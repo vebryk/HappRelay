@@ -1,0 +1,8 @@
+/target/
+*.exe
+*.pdb
+/settings.txt
+/profiles.txt
+/subs.json
+/xray_config.json
+/proxy_port.txt
