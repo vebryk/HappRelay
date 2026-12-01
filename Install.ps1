@@ -1,66 +1,227 @@
-param([string]$OwnerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value), [string]$Source = "$env:USERPROFILE\Downloads\zapret-discord-youtube-main")
+param(
+    [string]$Source,
+    [string]$HappPath,
+    [switch]$Plan,
+    [switch]$NonInteractive,
+    [string]$OwnerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+)
+
 $ErrorActionPreference = 'Stop'
-if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $child = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath"" -OwnerSid $OwnerSid -Source ""$Source"""
-    exit $child.ExitCode
+
+function Select-InstallPath {
+    param([string]$Name, [string]$Requested, [string[]]$Candidates, [scriptblock]$Validate)
+    if (!$Requested) {
+        $found = $Candidates | Where-Object { $_ -and (& $Validate $_) } | Select-Object -First 1
+        if ($NonInteractive) {
+            $Requested = $found
+        } elseif ($found) {
+            Write-Host "$Name found: $found"
+            $Requested = Read-Host 'Press Enter to use it or enter another folder'
+            if (!$Requested) { $Requested = $found }
+        } else {
+            $Requested = Read-Host "Enter the folder containing $Name"
+        }
+    }
+    if (!$Requested) { throw "$Name folder is required." }
+    $path = (Resolve-Path -LiteralPath $Requested.Trim().Trim('"')).ProviderPath
+    if (& $Validate $path) { return $path }
+    throw "Invalid $Name folder: $path"
 }
+
+function Get-HappCandidates {
+    foreach ($key in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )) {
+        Get-ItemProperty -Path $key -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -match '^Happ(?:\s|$)' } |
+            ForEach-Object {
+                $_.InstallLocation
+                if ($_.DisplayIcon -match '^\s*"?(.+?\.exe)"?(?:,-?\d+)?\s*$') {
+                    Split-Path -Path $Matches[1] -Parent
+                }
+            }
+    }
+    Join-Path $env:LOCALAPPDATA 'Programs\Happ'
+    Join-Path $env:LOCALAPPDATA 'Happ'
+    foreach ($folder in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))) {
+        if ($folder) { Join-Path $folder 'Happ' }
+    }
+    foreach ($disk in [IO.DriveInfo]::GetDrives()) {
+        if ($disk.DriveType -eq [IO.DriveType]::Fixed) { Join-Path $disk.Name 'Happ' }
+    }
+}
+
+function Get-ProfilePlan {
+    param([string]$From, [string]$Destination)
+    $ranges = @{ tcp = '12'; udp = '12' }
+    $filterPath = Join-Path $From 'utils\game_filter.enabled'
+    if (Test-Path -LiteralPath $filterPath -PathType Leaf) {
+        $filter = ConvertFrom-StringData (Get-Content -LiteralPath $filterPath -Raw)
+        foreach ($proto in 'tcp', 'udp') {
+            if ($filter.mode -in 'all', $proto -and $filter[$proto] -match '^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$') {
+                $ranges[$proto] = $filter[$proto]
+            }
+        }
+    }
+
+    Get-ChildItem -LiteralPath $From -Filter 'general*.bat' -File | Sort-Object {
+        if ($_.BaseName -match '^general \(ALT(\d*)\)$') {
+            if ($Matches[1]) { [int]$Matches[1] } else { 1 }
+        } elseif ($_.BaseName -eq 'general') { 999 } else { 100 }
+    }, BaseName | ForEach-Object {
+        $file = $_
+        $label = if ($file.BaseName -match '^general \((.+)\)$') { $Matches[1] } else { $file.BaseName }
+        try {
+            if ($label -notmatch '^[A-Za-z0-9_. -]+$') { throw 'unsupported profile name' }
+            $body = Get-Content -LiteralPath $file.FullName -Raw
+            $lines = $body -replace '\^[ \t]*\r?\n[ \t]*', ' '
+            if ($lines -notmatch '(?im)^[^\r\n]*"%BIN%winws\.exe"[ \t]+(--wf-[^\r\n]+)\r?$') {
+                throw 'winws arguments not found'
+            }
+            $arg = $Matches[1].Trim()
+            foreach ($ref in [regex]::Matches($arg, '(?i)%(BIN|LISTS)%([^"%]+)')) {
+                $dir = $ref.Groups[1].Value.ToLowerInvariant()
+                $leaf = $ref.Groups[2].Value
+                if ($leaf -match '[\\/:]' -or !(Test-Path -LiteralPath (Join-Path $From "$dir\$leaf") -PathType Leaf)) {
+                    throw "missing or unsupported file reference: $leaf"
+                }
+            }
+            $arg = $arg.Replace('%BIN%', "$Destination\bin\").Replace('%LISTS%', "$Destination\lists\")
+            $arg = $arg.Replace('%GameFilterTCP%', $ranges.tcp).Replace('%GameFilterUDP%', $ranges.udp)
+            if ($arg -match '[%\r\n]' -or ([regex]::Matches($arg, '"').Count % 2 -ne 0)) {
+                throw 'unsupported variables or quotes'
+            }
+            [pscustomobject]@{
+                Label = $label
+                Service = "HappRelay-$($label -replace ' ', '_')"
+                Command = '"' + "$Destination\bin\winws.exe" + '" ' + $arg
+            }
+        } catch {
+            Write-Warning "Skipped $($file.Name) - $($_.Exception.Message)"
+        }
+    }
+}
+
 try {
-    Remove-Item "$env:TEMP\HappRelay-install-error.txt" -ErrorAction SilentlyContinue
     $root = Join-Path $env:ProgramFiles 'HappRelay'
-    $profiles = Get-ChildItem -LiteralPath $Source -Filter 'general*.bat' | Sort-Object {
-        if ($_.BaseName -match '^general \(ALT(\d*)\)$') { if ($Matches[1]) { [int]$Matches[1] } else { 1 } }
-        elseif ($_.BaseName -eq 'general') { 999 }
-        else { 100 }
-    }, BaseName
-    if (!($profiles.BaseName -contains 'general (ALT13)')) { throw 'ALT13 missing' }
-    if (Get-Service zapret -ErrorAction SilentlyContinue) { throw 'Existing zapret service detected' }
-    New-Item -ItemType Directory -Force $root | Out-Null
-    Stop-Process -Name 'HappRelay' -Force -ErrorAction SilentlyContinue
-    Get-Service 'HappRelay-*' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
-    try { Stop-Service 'WinDivert' -Force -ErrorAction SilentlyContinue } catch {}
-    Start-Sleep -Milliseconds 300
-    Copy-Item -LiteralPath "$PSScriptRoot\HappRelay.exe" -Destination $root -Force
-    foreach ($dir in 'bin','lists') {
-        New-Item -ItemType Directory -Force "$root\$dir" | Out-Null
+    $zapretCandidates = @($PSScriptRoot, (Join-Path $PSScriptRoot 'zapret'))
+    if ($env:USERPROFILE) {
+        foreach ($folder in 'Downloads', 'Desktop', 'Documents') {
+            $search = Join-Path $env:USERPROFILE $folder
+            $zapretCandidates += Get-ChildItem -LiteralPath $search -Directory -Filter '*zapret*' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -ExpandProperty FullName
+        }
+    }
+    $Source = Select-InstallPath 'Zapret' $Source $zapretCandidates {
+        param($dir)
+        (Test-Path -LiteralPath (Join-Path $dir 'bin\winws.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $dir 'lists') -PathType Container) -and
+            [bool](Get-ChildItem -LiteralPath $dir -Filter 'general*.bat' -File | Select-Object -First 1)
+    }
+    $savedHappPath = Join-Path $root 'happ-path.txt'
+    $happCandidates = @()
+    if (Test-Path -LiteralPath $savedHappPath -PathType Leaf) {
+        $happCandidates += (Get-Content -LiteralPath $savedHappPath -Raw).Trim()
+    }
+    $happCandidates += @(Get-HappCandidates)
+    $HappPath = Select-InstallPath 'Happ' $HappPath $happCandidates {
+        param($dir)
+        (Test-Path -LiteralPath (Join-Path $dir 'core\xray.exe') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $dir 'tun\sing-box.exe') -PathType Leaf)
+    }
+
+    $profiles = @(Get-ProfilePlan $Source $root)
+    if (!$profiles.Count) { throw 'No compatible Zapret profiles found.' }
+    if ($profiles.Service | Group-Object | Where-Object Count -GT 1) { throw 'Duplicate profile names.' }
+    Write-Host "Zapret: $Source"
+    Write-Host "Happ:   $HappPath"
+    Write-Host "$($profiles.Count) compatible profiles: $($profiles.Label -join ', ')"
+    foreach ($core in 'core\xray.exe', 'tun\sing-box.exe') {
+        if (!(Test-Path -LiteralPath (Join-Path $HappPath $core) -PathType Leaf)) {
+            Write-Warning "Core missing: $core. Its server types will be unavailable."
+        }
+    }
+    if ($Plan) { return }
+
+    $app = Join-Path $PSScriptRoot 'HappRelay.exe'
+    if (!(Test-Path -LiteralPath $app -PathType Leaf)) {
+        throw 'HappRelay.exe is missing next to Install.ps1. Extract the complete release archive.'
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (!$admin) {
+        $quotedScript = $PSCommandPath.Replace("'", "''")
+        $quotedSource = $Source.Replace("'", "''")
+        $quotedHapp = $HappPath.Replace("'", "''")
+        $sid = ([Security.Principal.SecurityIdentifier]$OwnerSid).Value
+        $invoke = "& '$quotedScript' -Source '$quotedSource' -HappPath '$quotedHapp' -OwnerSid '$sid' -NonInteractive"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
+        $argsForAdmin = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+        $child = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList $argsForAdmin
+        if ($child.ExitCode) { throw "Elevated installer exited with code $($child.ExitCode)." }
+        Write-Host 'Happ Relay installed.'
+        return
+    }
+
+    $existingZapret = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+    if ($existingZapret -and $existingZapret.Status -ne 'Stopped') {
+        throw 'Stop the existing zapret service before installing Happ Relay.'
+    }
+    $owner = ([Security.Principal.SecurityIdentifier]$OwnerSid).Translate([Security.Principal.NTAccount]).Value
+    New-Item -ItemType Directory -Force -Path $root | Out-Null
+    $installed = Join-Path $root 'HappRelay.exe'
+    Get-Process -Name 'HappRelay' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $installed } | ForEach-Object {
+            Stop-Process -Id $_.Id -Force
+            $_.WaitForExit()
+        }
+    Get-Service -Name 'HappRelay-*' -ErrorAction SilentlyContinue |
+        Where-Object Status -NE Stopped | Stop-Service -Force
+    Copy-Item -LiteralPath $app -Destination $installed -Force
+    foreach ($dir in 'bin', 'lists') {
+        New-Item -ItemType Directory -Force -Path "$root\$dir" | Out-Null
         Get-ChildItem -LiteralPath "$Source\$dir" -File | ForEach-Object {
             $dst = Join-Path "$root\$dir" $_.Name
-            try { Copy-Item -LiteralPath $_.FullName -Destination $dst -Force -ErrorAction Stop }
-            catch { if (!(Test-Path $dst)) { throw } }
+            if (!(Test-Path -LiteralPath $dst) -or (Get-FileHash -LiteralPath $dst).Hash -ne (Get-FileHash -LiteralPath $_.FullName).Hash) {
+                Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+            }
         }
     }
-    $ranges = @{tcp='12';udp='12'}
-    if (Test-Path "$Source\utils\game_filter.enabled") {
-        $filter = ConvertFrom-StringData (Get-Content "$Source\utils\game_filter.enabled" -Raw)
-        foreach ($proto in 'tcp','udp') { if ($filter.mode -in 'all',$proto) { $ranges[$proto]=$filter[$proto] } }
-    }
-    $names = foreach ($file in $profiles) {
-        $label = if ($file.BaseName -eq 'general') { 'general' } elseif ($file.BaseName -match '^general \((.+)\)$') { $Matches[1] } else { $file.BaseName }
-        $service = "HappRelay-$($label -replace ' ','_')"
-        $body=Get-Content -LiteralPath $file.FullName -Raw
-        $pos=$body.IndexOf('--wf-')
-        if ($pos -lt 0) { throw "Invalid profile $label" }
-        $arg=$body.Substring($pos).Trim() -replace '\^\s*\r?\n',' '
-        $arg=$arg.Replace('%BIN%',"$root\bin\").Replace('%LISTS%',"$root\lists\").Replace('%GameFilterTCP%',$ranges.tcp).Replace('%GameFilterUDP%',$ranges.udp)
-        if ($arg -match '[%\r\n]') {throw "Unknown profile syntax $label"}
-        $path='"'+$root+'\bin\winws.exe" '+$arg
-        if (!(Get-Service $service -ErrorAction SilentlyContinue)) {
-            New-Service -Name $service -BinaryPathName $path -StartupType Manual -DisplayName "Happ Relay · $label" | Out-Null
-        } else { Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$service" ImagePath $path }
-        $sddl=(sc.exe sdshow $service | Where-Object {$_ -match '^D:'}).Trim()
-        $ace="(A;;CCLCSWRPWPLOCRRC;;;$OwnerSid)"
+
+    foreach ($profile in $profiles) {
+        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($profile.Service)'"
+        if (!$service) {
+            New-Service -Name $profile.Service -BinaryPathName $profile.Command -StartupType Manual -DisplayName "Happ Relay - $($profile.Label)" | Out-Null
+        } elseif ($service.PathName -ne $profile.Command) {
+            $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ PathName = $profile.Command; StartMode = 'Manual' }
+            if ($result.ReturnValue) { throw "Could not update $($profile.Service): $($result.ReturnValue)" }
+        }
+
+        $sddl = sc.exe sdshow $profile.Service | Where-Object { $_ -match '^D:' } | Select-Object -First 1
+        if ($LASTEXITCODE -or !$sddl) { throw "Could not read permissions: $($profile.Service)" }
+        $sddl = $sddl.Trim()
+        $ace = "(A;;CCLCSWRPWPLOCRRC;;;$OwnerSid)"
         if (!$sddl.Contains($ace)) {
-            $sddl=$sddl -replace '(S:.*)?$', '$1'
-            $idx=$sddl.IndexOf('S:')
-            if ($idx -lt 0) {$sddl+=$ace} else {$sddl=$sddl.Insert($idx,$ace)}
-            sc.exe sdset $service $sddl | Out-Null
-            if ($LASTEXITCODE) {throw "Service permissions: $service"}
+            $audit = $sddl.IndexOf('S:')
+            if ($audit -lt 0) { $sddl += $ace } else { $sddl = $sddl.Insert($audit, $ace) }
+            sc.exe sdset $profile.Service $sddl | Out-Null
+            if ($LASTEXITCODE) { throw "Could not set permissions: $($profile.Service)" }
         }
-        $label
     }
-    $names | Set-Content -Encoding utf8 "$root\profiles.txt"
-    $owner=([Security.Principal.SecurityIdentifier]$OwnerSid).Translate([Security.Principal.NTAccount]).Value
-    $action=New-ScheduledTaskAction -Execute "$root\HappRelay.exe" -Argument '--tray'
-    $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    [IO.File]::WriteAllLines((Join-Path $root 'profiles.txt'), [string[]]$profiles.Label)
+    [IO.File]::WriteAllText($savedHappPath, $HappPath)
+
+    $action = New-ScheduledTaskAction -Execute $installed -Argument '--tray'
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName 'Happ Relay' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $owner) -Settings $settings -User $owner -RunLevel Limited -Force | Out-Null
     Start-ScheduledTask -TaskName 'Happ Relay'
-} catch { $_ | Out-File "$env:TEMP\HappRelay-install-error.txt"; exit 1 }
+    Write-Host 'Happ Relay installed. Open it from the Windows notification area.'
+} catch {
+    $message = $_.Exception.Message
+    try { $message | Out-File -LiteralPath (Join-Path $env:TEMP 'HappRelay-install-error.txt') -Force }
+    catch { }
+    [Console]::Error.WriteLine($message)
+    exit 1
+}

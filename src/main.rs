@@ -2,6 +2,7 @@
 mod canvas;
 mod engine;
 mod geo;
+mod happ_paths;
 mod sub;
 mod vpn;
 mod zapret_test;
@@ -1184,6 +1185,8 @@ impl AppState {
                         .and_then(|cc| self.get_flag(cc));
                     if let Some(ref fpx) = flag_opt {
                         self.canvas.draw_flag_circle(flag_cx, flag_cy, 10.5, fpx);
+                    } else if srv.is_auto_selection() {
+                        self.canvas.draw_turbo_icon(flag_cx, flag_cy, text_muted);
                     } else {
                         self.canvas.draw_circle(
                             flag_cx,
@@ -1330,6 +1333,7 @@ impl AppState {
             if mode == 0 { selected } else { None }
         });
         let country_code = displayed.and_then(|s| s.country_code.clone());
+        let auto_selection = displayed.is_some_and(|s| s.is_auto_selection());
         let elapsed = session.map(|session| session.connected_at.elapsed());
 
         let (title_line, sub_line, dot_col) = if mode == 1 {
@@ -1361,6 +1365,8 @@ impl AppState {
         let d_flag_cy = RECT_DOCK_CARD.y + RECT_DOCK_CARD.h * 0.5;
         if let Some(fpx) = country_code.as_deref().and_then(|cc| self.get_flag(cc)) {
             self.canvas.draw_flag_circle(d_flag_cx, d_flag_cy, 12.5, &fpx);
+        } else if auto_selection {
+            self.canvas.draw_turbo_icon(d_flag_cx, d_flag_cy, text_muted);
         } else {
             self.canvas.draw_circle(d_flag_cx, d_flag_cy, 12.5, Color::rgb(42, 44, 52), 0.9);
             self.canvas.draw_bolt_icon(d_flag_cx, d_flag_cy, text_muted);

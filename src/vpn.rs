@@ -1,5 +1,6 @@
 use crate::{
     engine::wide,
+    happ_paths::find_core,
     sub::{
         decode_base64_str, percent_decode, split_fragment, split_host_port, split_query,
         ServerNode,
@@ -91,20 +92,16 @@ impl VpnCore {
         let use_singbox = is_singbox_uri(uri);
 
         let (core_dir, core_exe, socks_port, http_port, cfg) = if use_singbox {
-            let dir = PathBuf::from(r"D:\Happ\tun");
-            let exe = dir.join("sing-box.exe");
-            if !exe.exists() {
-                return Err("Не найден D:\\Happ\\tun\\sing-box.exe".into());
-            }
+            let exe = find_core("tun/sing-box.exe")
+                .ok_or("Не удалось найти sing-box.exe. Укажите папку Happ в установщике.")?;
+            let dir = exe.parent().unwrap().to_path_buf();
             let http_port = pick_free_port(20809);
             let cfg = build_singbox_config(uri, route_ru_direct, http_port)?;
             (dir, exe, http_port, http_port, cfg)
         } else {
-            let dir = PathBuf::from(r"D:\Happ\core");
-            let exe = dir.join("xray.exe");
-            if !exe.exists() {
-                return Err("Не найден D:\\Happ\\core\\xray.exe".into());
-            }
+            let exe = find_core("core/xray.exe")
+                .ok_or("Не удалось найти xray.exe. Укажите папку Happ в установщике.")?;
+            let dir = exe.parent().unwrap().to_path_buf();
             let socks_port = pick_free_port(20808);
             let http_port = pick_free_port(if socks_port == 20809 { 20810 } else { 20809 });
             let cfg = build_xray_config(server, route_ru_direct, socks_port, http_port)?;

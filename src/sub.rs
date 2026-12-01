@@ -30,6 +30,14 @@ pub struct ServerNode {
     pub ping_ms: Option<i32>, // None = untested, Some(-2) = checking, Some(-1) = timeout, Some(>=0) = ms
 }
 
+impl ServerNode {
+    pub fn is_auto_selection(&self) -> bool {
+        self.name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| matches!(word.to_lowercase().as_str(), "авто" | "автовыбор" | "auto" | "autoselect"))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Subscription {
     pub name: String,
@@ -462,9 +470,7 @@ fn ping_xray_group(
     tx: &mpsc::Sender<SubEvent>,
     allow_fallback: bool,
 ) {
-    let xray_dir = PathBuf::from(r"D:\Happ\core");
-    let xray_exe = xray_dir.join("xray.exe");
-    if !xray_exe.exists() {
+    let Some(xray_exe) = crate::happ_paths::find_core("core/xray.exe") else {
         for u in uris {
             let _ = tx.send(SubEvent::PingResult {
                 sub_idx,
@@ -473,7 +479,8 @@ fn ping_xray_group(
             });
         }
         return;
-    }
+    };
+    let xray_dir = xray_exe.parent().unwrap();
 
     let mut valid: Vec<(String, Value)> = Vec::new();
     for u in uris {
@@ -599,9 +606,7 @@ fn ping_xray_group(
 }
 
 fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEvent>) {
-    let sb_dir = PathBuf::from(r"D:\Happ\tun");
-    let sb_exe = sb_dir.join("sing-box.exe");
-    if !sb_exe.exists() {
+    let Some(sb_exe) = crate::happ_paths::find_core("tun/sing-box.exe") else {
         for u in uris {
             let _ = tx.send(SubEvent::PingResult {
                 sub_idx,
@@ -610,7 +615,8 @@ fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEven
             });
         }
         return;
-    }
+    };
+    let sb_dir = sb_exe.parent().unwrap();
 
     let mut valid: Vec<(String, Value)> = Vec::new();
     for u in uris {
