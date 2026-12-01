@@ -53,7 +53,7 @@ pub struct ProxySession {
 
 impl VpnCore {
     pub fn new() -> Self {
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("HappRelay");
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Pulse");
         let config_path = dir.join("xray_config.json");
         let port_path = dir.join("proxy_port.txt");
         cleanup_stale_proxy(&port_path);
@@ -115,13 +115,13 @@ impl VpnCore {
         fs::write(&self.config_path, serde_json::to_string_pretty(&cfg).unwrap())
             .map_err(|e| format!("Не удалось записать конфиг: {e}"))?;
 
-        let mut child = Command::new(&core_exe)
-            .args(["run", "-c", &self.config_path.to_string_lossy()])
+        let mut command = Command::new(&core_exe);
+        command.args(["run", "-c", &self.config_path.to_string_lossy()])
             .current_dir(&core_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(0x08000000)
-            .spawn()
+            .creation_flags(0x08000000);
+        let mut child = crate::helpers::spawn(&mut command)
             .map_err(|e| format!("Не удалось запустить ядро: {e}"))?;
 
         std::thread::sleep(Duration::from_millis(220));

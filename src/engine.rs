@@ -92,11 +92,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn load() -> Self {
-        let root = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_owned();
+        let root = crate::happ_paths::service_root();
         let profiles = fs::read_to_string(root.join("profiles.txt"))
             .unwrap_or_default()
             .trim_start_matches('\u{feff}')
@@ -104,7 +100,7 @@ impl Engine {
             .map(str::to_string)
             .collect::<Vec<_>>();
         let settings = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-            .join("HappRelay")
+            .join("Pulse")
             .join("settings.txt");
         let prefs = fs::read_to_string(&settings).unwrap_or_default();
         let mut lines = prefs.lines();
@@ -202,7 +198,7 @@ impl Engine {
                 let p = &self.profiles[self.selected];
                 let svc = handle(OpenServiceW(
                     scm.0,
-                    wide(&format!("HappRelay-{}", p.replace(' ', "_"))).as_ptr(),
+                    profile_service_name(p).as_ptr(),
                     SERVICE_START,
                 ))?;
                 if StartServiceW(svc.0, 0, ptr::null()) == 0 {
@@ -215,8 +211,25 @@ impl Engine {
     }
 }
 
+fn profile_service_name(profile: &str) -> Vec<u16> {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        let root = crate::happ_paths::service_root();
+        let fallback = if root.file_name().is_some_and(|name| name == "HappRelay") {
+            "HappRelay-"
+        } else {
+            "Pulse-Zapret-"
+        };
+        fs::read_to_string(root.join("zapret-service-prefix.txt")).ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| fallback.into())
+    });
+    wide(&format!("{prefix}{}", profile.replace(' ', "_")))
+}
+
 fn profile_status(scm: &Handle, profile: &str, stop: bool) -> Result<Option<String>, String> {
-    let name = wide(&format!("HappRelay-{}", profile.replace(' ', "_")));
+    let name = profile_service_name(profile);
     unsafe {
         let svc = handle(OpenServiceW(
             scm.0,
@@ -299,11 +312,11 @@ pub fn start_happ_service() -> Result<(), String> {
     }
 }
 
-pub fn stop_all_zapret_services(profiles: &[String]) -> Result<(), String> {
+pub fn stop_all_zapret_services(profiles: &[String], exiting: &std::sync::Mutex<bool>) -> Result<(), String> {
     unsafe {
         let scm = handle(OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT))?;
         for p in profiles {
-            let name = wide(&format!("HappRelay-{}", p.replace(' ', "_")));
+            let name = profile_service_name(p);
             if let Ok(svc) = handle(OpenServiceW(
                 scm.0,
                 name.as_ptr(),
@@ -311,8 +324,14 @@ pub fn stop_all_zapret_services(profiles: &[String]) -> Result<(), String> {
             )) {
                 let mut st: SERVICE_STATUS = std::mem::zeroed();
                 if QueryServiceStatus(svc.0, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED {
-                    if st.dwCurrentState == SERVICE_RUNNING {
-                        let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
+                    {
+                        let exiting = exiting.lock().unwrap();
+                        if *exiting {
+                            return Ok(());
+                        }
+                        if st.dwCurrentState == SERVICE_RUNNING {
+                            let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
+                        }
                     }
                     for _ in 0..35 {
                         std::thread::sleep(Duration::from_millis(100));
@@ -329,10 +348,10 @@ pub fn stop_all_zapret_services(profiles: &[String]) -> Result<(), String> {
     }
 }
 
-pub fn start_zapret_service_blocking(profile: &str) -> Result<(), String> {
+pub fn start_zapret_service_blocking(profile: &str, exiting: &std::sync::Mutex<bool>) -> Result<(), String> {
     unsafe {
         let scm = handle(OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT))?;
-        let name = wide(&format!("HappRelay-{}", profile.replace(' ', "_")));
+        let name = profile_service_name(profile);
         let svc = handle(OpenServiceW(
             scm.0,
             name.as_ptr(),
@@ -343,6 +362,10 @@ pub fn start_zapret_service_blocking(profile: &str) -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         if st.dwCurrentState == SERVICE_STOPPED {
+            let exiting = exiting.lock().unwrap();
+            if *exiting {
+                return Ok(());
+            }
             if StartServiceW(svc.0, 0, ptr::null()) == 0 {
                 return Err(std::io::Error::last_os_error().to_string());
             }

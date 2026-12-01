@@ -42,11 +42,9 @@ fn lookup(proxy_port: Option<u16>) -> Option<Location> {
     if let Some(p) = proxy_port {
         cmd.args(["--proxy", &format!("http://127.0.0.1:{p}")]);
     }
-    let result = cmd
-        .arg("https://ipwho.is/?lang=ru&fields=success,country,country_code,city,ip")
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
+    cmd.arg("https://ipwho.is/?lang=ru&fields=success,country,country_code,city,ip")
+        .creation_flags(0x08000000);
+    let result = crate::helpers::output(&mut cmd).ok()?;
     if !result.status.success() {
         return None;
     }

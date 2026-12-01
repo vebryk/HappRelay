@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -53,11 +53,11 @@ pub enum SubEvent {
         result: Result<Vec<ServerNode>, String>,
     },
     PingResult {
-        sub_idx: usize,
+        sub_idx: Option<usize>,
         raw_uri: String,
         ms: i32,
     },
-    PingDone,
+    PingDone(HashSet<String>),
 }
 
 pub struct SubManager {
@@ -75,7 +75,7 @@ pub struct SubManager {
 impl SubManager {
     pub fn load() -> Self {
         let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-            .join("HappRelay")
+            .join("Pulse")
             .join("subs.json");
         let (tx, rx) = mpsc::channel();
         let mut mgr = Self {
@@ -246,30 +246,30 @@ impl SubManager {
     }
 
     pub fn ping_all(&mut self) {
-        let Some(sub) = self.subs.get_mut(self.active_sub) else {
+        if self.pinging {
             return;
-        };
-        if sub.servers.is_empty() || self.pinging {
+        }
+        let jobs = collect_ping_jobs(&mut self.subs);
+        if jobs.is_empty() {
             return;
         }
         self.pinging = true;
-        self.status_msg = format!("Проверка пинга ({} серв.)…", sub.servers.len());
-        let jobs: Vec<String> = sub
-            .servers
-            .iter_mut()
-            .map(|s| {
-                s.ping_ms = Some(-2);
-                s.raw_uri.clone()
-            })
-            .collect();
-        let sub_idx = self.active_sub;
+        let server_count: usize = self.subs.iter().map(|sub| sub.servers.len()).sum();
+        self.status_msg = format!("Проверка всех серверов ({server_count})…");
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            run_proxy_ping_batch(jobs, sub_idx, tx.clone(), true);
+            // Each batch opens one local port and starts one probe thread per server.
+            for batch in jobs.chunks(32) {
+                run_proxy_ping_batch(batch, None, &tx);
+            }
+            let _ = tx.send(SubEvent::PingDone(jobs.into_iter().collect()));
         });
     }
 
     pub fn ping_one(&mut self, sub_idx: usize, srv_idx: usize) {
+        if self.pinging {
+            return;
+        }
         let Some(sub) = self.subs.get_mut(sub_idx) else {
             return;
         };
@@ -280,7 +280,7 @@ impl SubManager {
         let raw_uri = srv.raw_uri.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            run_proxy_ping_batch(vec![raw_uri], sub_idx, tx, false);
+            run_proxy_ping_batch(&[raw_uri], Some(sub_idx), &tx);
         });
     }
 
@@ -325,32 +325,21 @@ impl SubManager {
                     raw_uri,
                     ms,
                 }) => {
-                    changed = true;
-                    if let Some(sub) = self.subs.get_mut(sub_idx) {
-                        for srv in &mut sub.servers {
-                            if srv.raw_uri == raw_uri {
-                                srv.ping_ms = Some(ms);
-                            }
-                        }
-                        sort_servers_by_ping(sub);
+                    if self.pinging && sub_idx.is_some() {
+                        continue;
+                    }
+                    if apply_ping_result(&mut self.subs, sub_idx, &raw_uri, ms) {
+                        changed = true;
                         if !self.pinging {
                             let _ = self.save();
                         }
                     }
                 }
-                Ok(SubEvent::PingDone) => {
+                Ok(SubEvent::PingDone(tested)) => {
                     self.pinging = false;
                     changed = true;
-                    if let Some(sub) = self.subs.get_mut(self.active_sub) {
-                        sort_servers_by_ping(sub);
-                        let online = sub
-                            .servers
-                            .iter()
-                            .filter(|s| s.ping_ms.is_some_and(|p| p >= 0))
-                            .count();
-                        self.status_msg =
-                            format!("Пинг завершён · доступно {online}/{}", sub.servers.len());
-                    }
+                    let (online, total) = finish_ping_batch(&mut self.subs, &tested);
+                    self.status_msg = format!("Пинг завершён · доступно {online}/{total}");
                     let _ = self.save();
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
@@ -358,6 +347,63 @@ impl SubManager {
         }
         changed
     }
+}
+
+fn collect_ping_jobs(subs: &mut [Subscription]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut jobs = Vec::new();
+    for server in subs.iter_mut().flat_map(|sub| &mut sub.servers) {
+        server.ping_ms = Some(-2);
+        if seen.insert(server.raw_uri.clone()) {
+            jobs.push(server.raw_uri.clone());
+        }
+    }
+    jobs
+}
+
+fn apply_ping_result(
+    subs: &mut [Subscription],
+    sub_idx: Option<usize>,
+    raw_uri: &str,
+    ms: i32,
+) -> bool {
+    let mut changed = false;
+    for (index, sub) in subs.iter_mut().enumerate() {
+        if sub_idx.is_some_and(|target| target != index) {
+            continue;
+        }
+        let mut matched = false;
+        for server in &mut sub.servers {
+            if server.raw_uri == raw_uri {
+                server.ping_ms = Some(ms);
+                matched = true;
+            }
+        }
+        if matched {
+            sort_servers_by_ping(sub);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn finish_ping_batch(subs: &mut [Subscription], tested: &HashSet<String>) -> (usize, usize) {
+    let mut online = 0;
+    let mut total = 0;
+    for sub in subs {
+        for server in &mut sub.servers {
+            if tested.contains(&server.raw_uri) {
+                total += 1;
+                if server.ping_ms.is_some_and(|ms| ms >= 0) {
+                    online += 1;
+                } else {
+                    server.ping_ms = Some(-1);
+                }
+            }
+        }
+        sort_servers_by_ping(sub);
+    }
+    (online, total)
 }
 
 fn sort_servers_by_ping(sub: &mut Subscription) {
@@ -438,35 +484,31 @@ fn wait_port_ready(child: &mut Child, port: u16) -> bool {
 }
 
 fn run_proxy_ping_batch(
-    uris: Vec<String>,
-    sub_idx: usize,
-    tx: mpsc::Sender<SubEvent>,
-    send_done: bool,
+    uris: &[String],
+    sub_idx: Option<usize>,
+    tx: &mpsc::Sender<SubEvent>,
 ) {
     let mut xray_items = Vec::new();
     let mut sb_items = Vec::new();
     for uri in uris {
-        if is_singbox_uri(&uri) {
-            sb_items.push(uri);
+        if is_singbox_uri(uri) {
+            sb_items.push(uri.clone());
         } else {
-            xray_items.push(uri);
+            xray_items.push(uri.clone());
         }
     }
 
     if !xray_items.is_empty() {
-        ping_xray_group(&xray_items, sub_idx, &tx, true);
+        ping_xray_group(&xray_items, sub_idx, tx, true);
     }
     if !sb_items.is_empty() {
-        ping_singbox_group(&sb_items, sub_idx, &tx);
-    }
-    if send_done {
-        let _ = tx.send(SubEvent::PingDone);
+        ping_singbox_group(&sb_items, sub_idx, tx, true);
     }
 }
 
 fn ping_xray_group(
     uris: &[String],
-    sub_idx: usize,
+    sub_idx: Option<usize>,
     tx: &mpsc::Sender<SubEvent>,
     allow_fallback: bool,
 ) {
@@ -542,7 +584,7 @@ fn ping_xray_group(
     });
 
     let cfg_path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("HappRelay")
+        .join("Pulse")
         .join(format!("ping_xray_{}.json", ports[0]));
     if let Some(p) = cfg_path.parent() {
         let _ = fs::create_dir_all(p);
@@ -551,13 +593,14 @@ fn ping_xray_group(
         return;
     }
 
-    let child = Command::new(&xray_exe)
+    let mut command = Command::new(&xray_exe);
+    command
         .args(["run", "-c", &cfg_path.to_string_lossy()])
         .current_dir(&xray_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn();
+        .creation_flags(0x08000000);
+    let child = crate::helpers::spawn(&mut command);
 
     let Ok(mut child) = child else {
         let _ = fs::remove_file(&cfg_path);
@@ -605,7 +648,12 @@ fn ping_xray_group(
     let _ = fs::remove_file(&cfg_path);
 }
 
-fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEvent>) {
+fn ping_singbox_group(
+    uris: &[String],
+    sub_idx: Option<usize>,
+    tx: &mpsc::Sender<SubEvent>,
+    allow_fallback: bool,
+) {
     let Some(sb_exe) = crate::happ_paths::find_core("tun/sing-box.exe") else {
         for u in uris {
             let _ = tx.send(SubEvent::PingResult {
@@ -669,19 +717,20 @@ fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEven
     });
 
     let cfg_path = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-        .join("HappRelay")
+        .join("Pulse")
         .join(format!("ping_sb_{}.json", ports[0]));
     if fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()).is_err() {
         return;
     }
 
-    let child = Command::new(&sb_exe)
+    let mut command = Command::new(&sb_exe);
+    command
         .args(["run", "-c", &cfg_path.to_string_lossy()])
         .current_dir(&sb_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn();
+        .creation_flags(0x08000000);
+    let child = crate::helpers::spawn(&mut command);
 
     let Ok(mut child) = child else {
         let _ = fs::remove_file(&cfg_path);
@@ -692,6 +741,12 @@ fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEven
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&cfg_path);
+        if allow_fallback && valid.len() > 1 {
+            for (uri, _) in valid {
+                ping_singbox_group(&[uri], sub_idx, tx, false);
+            }
+            return;
+        }
         for (u, _) in valid {
             let _ = tx.send(SubEvent::PingResult {
                 sub_idx,
@@ -724,7 +779,7 @@ fn ping_singbox_group(uris: &[String], sub_idx: usize, tx: &mpsc::Sender<SubEven
 }
 
 fn get_or_create_hwid() -> String {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("HappRelay");
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Pulse");
     let hwid_path = dir.join("hwid.txt");
     if let Ok(existing) = fs::read_to_string(&hwid_path) {
         let clean = existing.trim();
@@ -836,10 +891,8 @@ fn fetch_and_parse(input: &str) -> Result<Vec<ServerNode>, String> {
         if no_proxy {
             cmd.args(["--noproxy", "*"]);
         }
-        let out = cmd
-            .arg(trimmed)
-            .creation_flags(0x08000000)
-            .output()
+        cmd.arg(trimmed).creation_flags(0x08000000);
+        let out = crate::helpers::output(&mut cmd)
             .map_err(|e| format!("Ошибка curl: {e}"))?;
         if out.status.success() {
             Ok(out.stdout)
@@ -1353,4 +1406,49 @@ pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
         i += 4;
     }
     Some(out)
+}
+
+
+#[test]
+fn bulk_ping_includes_all_subscriptions_and_updates_duplicate_servers() {
+    fn subscription(links: &[&str]) -> Subscription {
+        Subscription {
+            name: String::new(),
+            url: String::new(),
+            servers: links
+                .iter()
+                .map(|&uri| ServerNode {
+                    name: uri.into(),
+                    country_code: None,
+                    proto: String::new(),
+                    host: String::new(),
+                    port: 0,
+                    raw_uri: uri.into(),
+                    ping_ms: None,
+                })
+                .collect(),
+            selected: 0,
+            updated_at: String::new(),
+        }
+    }
+
+    let mut subs = vec![
+        subscription(&["shared", "first"]),
+        subscription(&["second", "shared"]),
+    ];
+    let jobs = collect_ping_jobs(&mut subs);
+    assert_eq!(jobs, ["shared", "first", "second"]);
+    assert!(subs
+        .iter()
+        .flat_map(|sub| &sub.servers)
+        .all(|node| node.ping_ms == Some(-2)));
+
+    assert!(apply_ping_result(&mut subs, None, "shared", 70));
+    assert!(apply_ping_result(&mut subs, None, "second", 40));
+    let tested = jobs.into_iter().collect();
+    assert_eq!(finish_ping_batch(&mut subs, &tested), (3, 4));
+    assert_eq!(subs[0].servers[1].ping_ms, Some(-1));
+    assert_eq!(subs[1].servers[0].raw_uri, "second");
+    assert_eq!(subs[1].servers[1].ping_ms, Some(70));
+    assert_eq!(subs[1].servers[subs[1].selected].raw_uri, "second");
 }

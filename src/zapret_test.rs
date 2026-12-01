@@ -7,7 +7,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -72,6 +72,7 @@ pub struct ZapretTester {
     pub best_idx: Option<usize>,
     pub status_line: String,
     stop_flag: Arc<AtomicBool>,
+    exiting: Arc<Mutex<bool>>,
     rx: Option<Receiver<TestEvent>>,
 }
 
@@ -90,6 +91,7 @@ impl ZapretTester {
             best_idx: None,
             status_line: "Проверка всех профилей по стандарту Zapret (Discord, YouTube, Google, Cloudflare)".into(),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            exiting: Arc::new(Mutex::new(false)),
             rx: None,
         }
     }
@@ -132,6 +134,7 @@ impl ZapretTester {
         self.rx = Some(rx);
         let list = profiles.to_vec();
         let stop = self.stop_flag.clone();
+        let exiting = self.exiting.clone();
 
         std::thread::spawn(move || {
             let total_profiles = list.len();
@@ -144,7 +147,7 @@ impl ZapretTester {
                 }
                 let _ = tx.send(TestEvent::Started(idx));
 
-                if let Err(e) = stop_all_zapret_services(&list) {
+                if let Err(e) = stop_all_zapret_services(&list, &exiting) {
                     let _ = tx.send(TestEvent::Error { idx, msg: e });
                     continue;
                 }
@@ -152,7 +155,7 @@ impl ZapretTester {
                     cancelled = true;
                     break;
                 }
-                if let Err(e) = start_zapret_service_blocking(profile) {
+                if let Err(e) = start_zapret_service_blocking(profile, &exiting) {
                     let _ = tx.send(TestEvent::Error { idx, msg: e });
                     continue;
                 }
@@ -175,7 +178,7 @@ impl ZapretTester {
                 });
             }
 
-            let _ = stop_all_zapret_services(&list);
+            let _ = stop_all_zapret_services(&list, &exiting);
             let _ = total_profiles;
             let _ = tx.send(TestEvent::AllDone { cancelled });
         });
@@ -186,6 +189,11 @@ impl ZapretTester {
             self.stop_flag.store(true, Ordering::Release);
             self.status_line = "Остановка теста…".into();
         }
+    }
+
+    pub fn finish_for_exit(&mut self) {
+        *self.exiting.lock().unwrap() = true;
+        self.cancel();
     }
 
     /// Returns Some(best_idx) when all tests finished cleanly and a best profile was found.
@@ -333,7 +341,8 @@ fn run_standard_suite(stop: &Arc<AtomicBool>) -> (usize, usize, usize, u32) {
                     "--show-error",
                 ]);
                 cmd.args(*flags);
-                let out = cmd.arg(url).creation_flags(0x08000000).output();
+                cmd.arg(url).creation_flags(0x08000000);
+                let out = crate::helpers::output(&mut cmd);
                 let elapsed = start.elapsed().as_millis() as u64;
 
                 match out {

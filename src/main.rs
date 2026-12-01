@@ -1,9 +1,13 @@
 #![windows_subsystem = "windows"]
+mod audio;
 mod canvas;
 mod engine;
 mod geo;
+mod helpers;
 mod happ_paths;
+mod startup;
 mod sub;
+mod updater;
 mod vpn;
 mod zapret_test;
 
@@ -31,31 +35,6 @@ use zapret_test::{ProfileTestStatus, ZapretTester};
 extern "system" {
     fn timeBeginPeriod(uPeriod: u32) -> u32;
     fn timeEndPeriod(uPeriod: u32) -> u32;
-    fn PlaySoundW(pszSound: *const u16, hmod: *mut std::ffi::c_void, fdwSound: u32) -> i32;
-}
-
-const SND_ASYNC: u32 = 0x0001;
-const SND_NODEFAULT: u32 = 0x0002;
-const SND_MEMORY: u32 = 0x0004;
-static HOVER_WAV: &[u8] = include_bytes!("../hover.wav");
-static CLICK_WAV: &[u8] = include_bytes!("../click.wav");
-
-fn play_wav(bytes: &'static [u8]) {
-    unsafe {
-        PlaySoundW(
-            bytes.as_ptr().cast(),
-            ptr::null_mut(),
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
-}
-
-fn play_hover_sound() {
-    play_wav(HOVER_WAV);
-}
-
-fn play_click_sound() {
-    play_wav(CLICK_WAV);
 }
 
 use windows_sys::Win32::{
@@ -125,6 +104,7 @@ const RECT_SET_ZAP_DD: RectF = RectF::new(242.0, 184.0, 290.0, 34.0);
 const RECT_SET_ZAP_TEST: RectF = RectF::new(540.0, 184.0, 78.0, 34.0);
 const RECT_SET_AUTO_TOGGLE: RectF = RectF::new(570.0, 242.0, 48.0, 26.0);
 const RECT_SET_RU_TOGGLE: RectF = RectF::new(570.0, 294.0, 48.0, 26.0);
+const RECT_SET_STARTUP_TOGGLE: RectF = RectF::new(570.0, 346.0, 48.0, 26.0);
 const RECT_SET_DONE: RectF = RectF::new(498.0, 398.0, 120.0, 34.0);
 
 // Sub Modal rects (centered in 860x560)
@@ -168,6 +148,7 @@ enum HitTarget {
     SetZapTest,
     SetAutoToggle,
     SetRuToggle,
+    SetStartupToggle,
     SetDone,
     // Sub modal
     ModalName,
@@ -214,6 +195,7 @@ fn settings_backdrop_is_silent_and_settings_buttons_remain_interactive() {
     assert!(!HitTarget::SettingsBackdrop.is_interactive());
     assert!(!HitTarget::SettingsBackdrop.is_button());
     assert!(HitTarget::SetDone.is_button());
+    assert!(HitTarget::SetStartupToggle.is_button());
     assert!(HitTarget::SetZapDropdown.is_button());
 }
 
@@ -239,6 +221,7 @@ struct HoverAnim {
     mode_pos: f32, // 0.0 = Off, 1.0 = Proxy, 2.0 = Zapret
     auto_toggle_pos: f32,
     ru_toggle_pos: f32,
+    startup_toggle_pos: f32,
     dropdown_open: f32,
     spin_geo: f32,
     spin_sub: f32,
@@ -246,7 +229,7 @@ struct HoverAnim {
 }
 
 impl HoverAnim {
-    fn new(init_mode: f32, auto_on: bool, ru_direct: bool) -> Self {
+    fn new(init_mode: f32, auto_on: bool, ru_direct: bool, startup_on: bool) -> Self {
         Self {
             button_hover: HashMap::new(),
             button_press: None,
@@ -254,6 +237,7 @@ impl HoverAnim {
             mode_pos: init_mode,
             auto_toggle_pos: if auto_on { 1.0 } else { 0.0 },
             ru_toggle_pos: if ru_direct { 1.0 } else { 0.0 },
+            startup_toggle_pos: if startup_on { 1.0 } else { 0.0 },
             dropdown_open: 0.0,
             spin_geo: 0.0,
             spin_sub: 0.0,
@@ -320,6 +304,9 @@ struct AppState {
     vpn: VpnCore,
     tester: ZapretTester,
     settings_open: bool,
+    startup_on: bool,
+    startup_error: bool,
+    update: updater::UpdateCheck,
     settings_background: Vec<u32>,
     pending_button: Option<(HitTarget, Instant)>,
     test_modal_open: bool,
@@ -406,6 +393,17 @@ impl AppState {
             self.zap_status = Ok("Тестирование…".into());
         }
 
+        let safe_to_restart = !visible
+            && self.vpn_state == Ok(false)
+            && !self.tester.running
+            && !self.subs.pinging
+            && !self.subs.fetching;
+        if self.update.tick(safe_to_restart) {
+            self.tester.finish_for_exit();
+            unsafe { PostQuitMessage(0) };
+            return;
+        }
+
         let (tray_icon, tip) = match (self.vpn_state.as_ref(), self.zap_status.as_deref()) {
             (Ok(true), Ok("Остановлен")) => (
                 &self.icon_happ,
@@ -431,6 +429,7 @@ impl AppState {
             _ => (&self.icon_idle, "Не удалось проверить состояние".into()),
         };
 
+        let tip = format!("Pulse · {tip}");
         if self.last_tip != tip {
             self.tray.set_icon(tray_icon);
             self.tray.set_tip(&tip);
@@ -648,6 +647,9 @@ impl AppState {
             if RECT_SET_RU_TOGGLE.contains(lx, ly) {
                 return HitTarget::SetRuToggle;
             }
+            if RECT_SET_STARTUP_TOGGLE.contains(lx, ly) {
+                return HitTarget::SetStartupToggle;
+            }
             if RECT_SET_DONE.contains(lx, ly) {
                 return HitTarget::SetDone;
             }
@@ -778,6 +780,11 @@ impl AppState {
         smooth(&mut self.anim.mode_pos, mode_target, 16.0);
         smooth(&mut self.anim.auto_toggle_pos, if self.engine.auto { 1.0 } else { 0.0 }, 18.0);
         smooth(&mut self.anim.ru_toggle_pos, if self.subs.route_ru_direct { 1.0 } else { 0.0 }, 18.0);
+        smooth(
+            &mut self.anim.startup_toggle_pos,
+            if self.startup_on { 1.0 } else { 0.0 },
+            18.0,
+        );
         smooth(&mut self.anim.dropdown_open, if self.dropdown_opened { 1.0 } else { 0.0 }, 18.0);
 
         // Smooth scroll inertia
@@ -888,7 +895,7 @@ impl AppState {
         // 2. Titlebar (y: 0..38)
         self.canvas.draw_brand_icon(24.0, 19.0, Color::rgb(235, 238, 245));
         self.canvas.draw_text(
-            "Happ Relay",
+            "Pulse",
             RectF::new(40.0, 0.0, 160.0, HEADER_H),
             self.canvas.fonts.title_brand,
             text_primary,
@@ -1546,14 +1553,30 @@ impl AppState {
         );
         self.draw_toggle(HitTarget::SetRuToggle, RECT_SET_RU_TOGGLE, self.anim.ru_toggle_pos);
 
-        // Status info
-        let st_line = match &self.zap_status {
-            Ok(s) => format!("Zapret: {s}"),
-            Err(e) => format!("Zapret: {e}"),
+        self.canvas.draw_text(
+            "Запускать Pulse при входе в Windows",
+            RectF::new(242.0, 346.0, 316.0, 26.0),
+            self.canvas.fonts.body,
+            text_primary,
+            Align::Left,
+        );
+        self.draw_toggle(
+            HitTarget::SetStartupToggle,
+            RECT_SET_STARTUP_TOGGLE,
+            self.anim.startup_toggle_pos,
+        );
+
+        let st_line = if self.startup_error {
+            "Не удалось изменить автозапуск Pulse".to_owned()
+        } else {
+            match &self.zap_status {
+                Ok(s) => format!("Zapret: {s}"),
+                Err(e) => format!("Zapret: {e}"),
+            }
         };
         self.canvas.draw_text_plain(
             &st_line,
-            RectF::new(242.0, 344.0, 376.0, 24.0),
+            RectF::new(242.0, 374.0, 376.0, 20.0),
             self.canvas.fonts.small,
             text_dim,
             Align::Left,
@@ -2130,7 +2153,7 @@ unsafe extern "system" fn wnd_proc(
                 let new_hover = state.hit_test(lx, ly);
                 if new_hover != state.hover {
                     if new_hover.is_interactive() {
-                        play_hover_sound();
+                        audio::hover();
                     }
                     state.hover = new_hover;
                 }
@@ -2295,7 +2318,7 @@ unsafe extern "system" fn wnd_proc(
                 }
 
                 if target.is_interactive() {
-                    play_click_sound();
+                    audio::click();
                 }
 
                 if target.is_button() && state.anim_running {
@@ -2327,6 +2350,12 @@ unsafe fn activate_target(state: &mut AppState, hwnd: HWND, target: HitTarget) {
         HitTarget::Settings => {
             state.settings_open = !state.settings_open;
             state.dropdown_opened = false;
+            if state.settings_open {
+                if let Ok(enabled) = startup::enabled() {
+                    state.startup_on = enabled;
+                }
+                state.startup_error = false;
+            }
         }
         HitTarget::Minimize => {
             ShowWindow(hwnd, SW_MINIMIZE);
@@ -2444,6 +2473,14 @@ unsafe fn activate_target(state: &mut AppState, hwnd: HWND, target: HitTarget) {
                 }
             }
         }
+        HitTarget::SetStartupToggle => {
+            state.dropdown_opened = false;
+            let enabled = !state.startup_on;
+            state.startup_error = startup::set_enabled(enabled).is_err();
+            if !state.startup_error {
+                state.startup_on = enabled;
+            }
+        }
         HitTarget::ModalName => {
             SetFocus(hwnd);
             if let Some(ref mut m) = state.modal {
@@ -2526,11 +2563,45 @@ fn show_main_window(hwnd: HWND) {
     }
 }
 
+fn confirm_tray_exit(hwnd: HWND) -> bool {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return false;
+        }
+        let added = AppendMenuW(menu, MF_STRING, 1, wide("Закрыть Pulse…").as_ptr());
+        let mut cursor = POINT { x: 0, y: 0 };
+        let mut selected = 0;
+        if added != 0 && GetCursorPos(&mut cursor) != 0 {
+            SetForegroundWindow(hwnd);
+            selected = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                0,
+                hwnd,
+                ptr::null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+        DestroyMenu(menu);
+
+        selected == 1
+            && MessageBoxW(
+                hwnd,
+                wide("Закрыть Pulse и завершить его фоновые процессы? Если включён встроенный VPN, он отключится. Работающий Zapret продолжит работу.").as_ptr(),
+                wide("Закрыть Pulse").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            ) == IDYES
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let hidden = std::env::args().any(|a| a == "--tray");
-    let title_w = wide("Happ Relay");
+    let title_w = wide("Pulse");
     unsafe {
-        let other = FindWindowW(ptr::null(), title_w.as_ptr());
+        let other = FindWindowW(wide("PulseWindow").as_ptr(), title_w.as_ptr());
         if !other.is_null() {
             if !hidden {
                 show_main_window(other);
@@ -2540,6 +2611,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    helpers::init()?;
     ui::init()?;
     let mut msg_win = ui::MessageWindow::default();
     ui::MessageWindow::builder().build(&mut msg_win)?;
@@ -2557,11 +2629,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ui::TrayNotification::builder()
         .parent(&msg_win)
         .icon(Some(&icon_happ))
-        .tip(Some("Happ Relay"))
+        .tip(Some("Pulse"))
         .build(&mut tray)?;
 
     let engine = Engine::load();
     let auto_on = engine.auto;
+    let startup_on = startup::enabled().unwrap_or(false);
     let tester = ZapretTester::new(&engine.profiles);
     let subs = SubManager::load();
     let ru_direct = subs.route_ru_direct;
@@ -2570,7 +2643,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let init_mode = if engine.zapret_enabled() { 2.0 } else { 0.0 };
 
-    let class_name = wide("HappRelayFluxWindow");
+    let class_name = wide("PulseWindow");
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -2713,6 +2786,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         vpn: VpnCore::new(),
         tester,
         settings_open: false,
+        startup_on,
+        startup_error: false,
+        update: updater::UpdateCheck::new(),
         settings_background: Vec::new(),
         pending_button: None,
         test_modal_open: false,
@@ -2726,7 +2802,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         icon_idle,
         last_tip: String::new(),
         stars: build_stars(),
-        anim: HoverAnim::new(init_mode, auto_on, ru_direct),
+        anim: HoverAnim::new(init_mode, auto_on, ru_direct, startup_on),
         hover: HitTarget::None,
         dropdown_opened: false,
         dropdown_scroll: 0.0,
@@ -2780,6 +2856,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     unsafe { InvalidateRect(temp_hwnd, ptr::null(), 0) };
                 }
             }
+            OnContextMenu if handle == tray_handle => {
+                if confirm_tray_exit(temp_hwnd) {
+                    state_events.borrow_mut().tester.finish_for_exit();
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
             OnNotice => {
                 if let Ok(mut s) = state_events.try_borrow_mut() {
                     s.sync_status();
@@ -2795,6 +2877,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.borrow_mut().update_anim_timer();
     }
 
+    updater::acknowledge_startup();
+
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -2809,6 +2893,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = pacer_handle.join();
 
     state.borrow_mut().vpn.stop();
+    helpers::shutdown();
 
     if !subscription.is_null() {
         unsafe {
@@ -2825,12 +2910,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--apply-update") {
+        if let [_, _, tag, parent] = args.as_slice() {
+            if let (Some(tag), Some(parent)) = (tag.to_str(), parent.to_str()) {
+                let _ = updater::apply(tag, parent);
+            }
+        }
+        return;
+    }
     if let Err(e) = run() {
         unsafe {
             MessageBoxW(
                 ptr::null_mut(),
                 wide(&e.to_string()).as_ptr(),
-                wide("Happ Relay").as_ptr(),
+                wide("Pulse").as_ptr(),
                 MB_ICONERROR,
             );
         }

@@ -1,5 +1,5 @@
 @echo off
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1" %*
-set "relayInstallExit=%errorlevel%"
+set "pulseInstallExit=%errorlevel%"
 pause
-exit /b %relayInstallExit%
+exit /b %pulseInstallExit%

@@ -2,6 +2,7 @@ param(
     [string]$Source,
     [string]$HappPath,
     [switch]$Plan,
+    [switch]$ServicePhase,
     [switch]$NonInteractive,
     [switch]$PauseOnFailure,
     [string]$OwnerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
@@ -55,7 +56,7 @@ function Get-HappCandidates {
 }
 
 function Get-ProfilePlan {
-    param([string]$From, [string]$Destination)
+    param([string]$From, [string]$Destination, [string]$ServicePrefix)
     $ranges = @{ tcp = '12'; udp = '12' }
     $filterPath = Join-Path $From 'utils\game_filter.enabled'
     if (Test-Path -LiteralPath $filterPath -PathType Leaf) {
@@ -101,7 +102,7 @@ function Get-ProfilePlan {
             }
             [pscustomobject]@{
                 Label = $label
-                Service = "HappRelay-$($label -replace ' ', '_')"
+                Service = "$ServicePrefix$($label -replace ' ', '_')"
                 Command = '"' + "$Destination\bin\winws.exe" + '" ' + $arg
             }
         } catch {
@@ -111,7 +112,7 @@ function Get-ProfilePlan {
 }
 
 function Initialize-ServiceConfiguration {
-    if ('HappRelayServiceConfiguration' -as [type]) { return }
+    if ('PulseServiceConfiguration' -as [type]) { return }
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -119,7 +120,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
-public static class HappRelayServiceConfiguration {
+public static class PulseServiceConfiguration {
     const uint Connect = 1;
     const uint ChangeConfig = 2;
     const uint ManualStart = 3;
@@ -235,87 +236,229 @@ public static class HappRelayServiceConfiguration {
 '@
 }
 
-try {
-    $app = Join-Path $PSScriptRoot 'HappRelay.exe'
-    if (!$Plan -and !(Test-Path -LiteralPath $app -PathType Leaf)) {
-        throw 'Download the HappRelay Windows ZIP from https://github.com/vebryk/HappRelay/releases and extract it before running Install.cmd. The source ZIP does not contain HappRelay.exe.'
+
+function Get-PreviousPulseTasks {
+    param([string[]]$PreviousExecutables)
+    Get-ScheduledTask -TaskPath '\' -TaskName 'Pulse','Happ Relay' -ErrorAction SilentlyContinue |
+        Where-Object { @($_.Actions).Count -eq 1 -and $_.Actions[0].Execute -in $PreviousExecutables }
+}
+
+function Initialize-PulseWindows {
+    if ('PulseInstallWindows' -as [type]) { return }
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class PulseInstallWindows {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string windowClass, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")]
+    public static extern bool PostThreadMessage(uint thread, uint message, UIntPtr wParam, IntPtr lParam);
+}
+"@
+}
+
+function Get-PulseWindowProcess {
+    param([bool]$Legacy)
+    $window = if ($Legacy) {
+        [PulseInstallWindows]::FindWindow($null, 'Happ Relay')
+    } else {
+        [PulseInstallWindows]::FindWindow('PulseWindow', 'Pulse')
     }
-    $root = Join-Path $env:ProgramFiles 'HappRelay'
-    $zapretCandidates = @($PSScriptRoot, (Join-Path $PSScriptRoot 'zapret'))
-    if ($env:USERPROFILE) {
-        foreach ($folder in 'Downloads', 'Desktop', 'Documents') {
-            $search = Join-Path $env:USERPROFILE $folder
-            $zapretCandidates += Get-ChildItem -LiteralPath $search -Directory -Filter '*zapret*' -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -ExpandProperty FullName
+    $windowPid = [uint32]0
+    $threadId = if ($window -ne [IntPtr]::Zero) {
+        [PulseInstallWindows]::GetWindowThreadProcessId($window, [ref]$windowPid)
+    } else { 0 }
+    [pscustomobject]@{ ProcessId = $windowPid; ThreadId = $threadId }
+}
+
+function Close-PulseApplications {
+    param([string[]]$Executables)
+    Initialize-PulseWindows
+    $instances = Get-Process -Name 'Pulse','HappRelay' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -in $Executables }
+    foreach ($instance in $instances) {
+        $window = Get-PulseWindowProcess ($instance.Name -eq 'HappRelay')
+        if ($window.ProcessId -ne $instance.Id -or ![PulseInstallWindows]::PostThreadMessage($window.ThreadId, 0x0012, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+            throw 'Close Pulse from its tray menu before installing.'
         }
+        if (!$instance.WaitForExit(10000)) { throw 'Pulse did not finish shutting down.' }
     }
-    $Source = Select-InstallPath 'Zapret' $Source $zapretCandidates {
-        param($dir)
-        (Test-Path -LiteralPath (Join-Path $dir 'bin\winws.exe') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $dir 'lists') -PathType Container) -and
-            [bool](Get-ChildItem -LiteralPath $dir -Filter 'general*.bat' -File | Select-Object -First 1)
-    }
-    $savedHappPath = Join-Path $root 'happ-path.txt'
-    $happCandidates = @()
-    if (Test-Path -LiteralPath $savedHappPath -PathType Leaf) {
-        $happCandidates += (Get-Content -LiteralPath $savedHappPath -Raw).Trim()
-    }
-    $happCandidates += @(Get-HappCandidates)
-    $HappPath = Select-InstallPath 'Happ' $HappPath $happCandidates {
-        param($dir)
-        (Test-Path -LiteralPath (Join-Path $dir 'core\xray.exe') -PathType Leaf) -or
-            (Test-Path -LiteralPath (Join-Path $dir 'tun\sing-box.exe') -PathType Leaf)
+}
+
+function Install-PulseApplication {
+    param([string]$SourceExe, [string]$InstalledExe, [string[]]$PreviousExecutables,
+        [bool]$EnableStartup)
+    Close-PulseApplications ($PreviousExecutables + $InstalledExe)
+
+    $localData = Join-Path $env:LOCALAPPDATA 'Pulse'
+    $legacyData = Join-Path $env:LOCALAPPDATA 'HappRelay'
+    New-Item -ItemType Directory -Path $localData -Force | Out-Null
+    foreach ($name in 'settings.txt','subs.json','hwid.txt','proxy_port.txt') {
+        $old = Join-Path $legacyData $name
+        $new = Join-Path $localData $name
+        if ((Test-Path -LiteralPath $old -PathType Leaf) -and !(Test-Path -LiteralPath $new)) {
+            Copy-Item -LiteralPath $old -Destination $new
+        }
     }
 
-    $profiles = @(Get-ProfilePlan $Source $root)
-    if (!$profiles.Count) { throw 'No compatible Zapret profiles found.' }
-    if ($profiles.Service | Group-Object | Where-Object Count -GT 1) { throw 'Duplicate profile names.' }
-    Write-Host "Zapret: $Source"
-    Write-Host "Happ:   $HappPath"
-    Write-Host "$($profiles.Count) compatible profiles: $($profiles.Label -join ', ')"
-    foreach ($core in 'core\xray.exe', 'tun\sing-box.exe') {
-        if (!(Test-Path -LiteralPath (Join-Path $HappPath $core) -PathType Leaf)) {
-            Write-Warning "Core missing: $core. Its server types will be unavailable."
+    $destination = Split-Path -Parent $InstalledExe
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    $pending = "$InstalledExe.new"
+    $backup = "$InstalledExe.previous"
+    Copy-Item -LiteralPath $SourceExe -Destination $pending -Force
+    $replacing = Test-Path -LiteralPath $InstalledExe -PathType Leaf
+    if ($replacing) { [IO.File]::Replace($pending, $InstalledExe, $backup) }
+    else { Move-Item -LiteralPath $pending -Destination $InstalledExe }
+
+    $running = $null
+    try {
+        $running = Start-Process -FilePath $InstalledExe -ArgumentList '--tray' -PassThru
+        $started = $false
+        for ($i = 0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 200
+            if ($running.HasExited) { break }
+            $window = Get-PulseWindowProcess $false
+            if ($window.ProcessId -eq $running.Id) {
+                Start-Sleep -Milliseconds 400
+                $started = !$running.HasExited
+                break
+            }
         }
+        if (!$started) { throw 'Pulse did not initialize after installation.' }
+
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if ($EnableStartup) {
+            if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
+            New-ItemProperty -LiteralPath $runKey -Name Pulse -Value ('"' + $InstalledExe + '" --tray') -PropertyType String -Force | Out-Null
+        }
+    } catch {
+        if ($running -and !$running.HasExited) {
+            Stop-Process -InputObject $running
+            [void]$running.WaitForExit(5000)
+        }
+        if ($replacing) {
+            Copy-Item -LiteralPath $backup -Destination $pending -Force
+            [IO.File]::Replace($pending, $InstalledExe, "$InstalledExe.failed")
+            Start-Process -FilePath $InstalledExe -ArgumentList '--tray'
+        } else {
+            Move-Item -LiteralPath $InstalledExe -Destination "$InstalledExe.failed" -Force
+            $oldApp = $PreviousExecutables | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($oldApp) { Start-Process -FilePath $oldApp -ArgumentList '--tray' }
+        }
+        throw
     }
-    if ($Plan) { return }
+}
+
+try {
+    $app = Join-Path $PSScriptRoot 'Pulse.exe'
+    if (!$Plan -and !(Test-Path -LiteralPath $app -PathType Leaf)) {
+        throw 'Download the Pulse Windows ZIP from https://github.com/vebryk/HappRelay/releases and extract it before running Install.cmd. The source ZIP does not contain Pulse.exe.'
+    }
+    $root = Join-Path $env:ProgramFiles 'Pulse'
+    $legacyRoot = Join-Path $env:ProgramFiles 'HappRelay'
+    $previousExes = @((Join-Path $root 'Pulse.exe'), (Join-Path $legacyRoot 'HappRelay.exe'))
+    $installed = Join-Path $env:LOCALAPPDATA 'Programs\Pulse\Pulse.exe'
+    $configuredRoot = @($root, $legacyRoot) | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_ 'profiles.txt') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_ 'bin\winws.exe') -PathType Leaf)
+    } | Select-Object -First 1
+    $reuseServices = !$Plan -and $configuredRoot -and !$Source -and !$HappPath
+    if (!$reuseServices) {
+        $zapretCandidates = @($PSScriptRoot, (Join-Path $PSScriptRoot 'zapret'))
+        if ($env:USERPROFILE) {
+            foreach ($folder in 'Downloads', 'Desktop', 'Documents') {
+                $search = Join-Path $env:USERPROFILE $folder
+                $zapretCandidates += Get-ChildItem -LiteralPath $search -Directory -Filter '*zapret*' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -ExpandProperty FullName
+            }
+        }
+        $Source = Select-InstallPath 'Zapret' $Source $zapretCandidates {
+            param($dir)
+            (Test-Path -LiteralPath (Join-Path $dir 'bin\winws.exe') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $dir 'lists') -PathType Container) -and
+                [bool](Get-ChildItem -LiteralPath $dir -Filter 'general*.bat' -File | Select-Object -First 1)
+        }
+        $savedHappPath = Join-Path $root 'happ-path.txt'
+        $happCandidates = @()
+        if (Test-Path -LiteralPath $savedHappPath -PathType Leaf) {
+            $happCandidates += (Get-Content -LiteralPath $savedHappPath -Raw).Trim()
+        }
+        $happCandidates += @(Get-HappCandidates)
+        $HappPath = Select-InstallPath 'Happ' $HappPath $happCandidates {
+            param($dir)
+            (Test-Path -LiteralPath (Join-Path $dir 'core\xray.exe') -PathType Leaf) -or
+                (Test-Path -LiteralPath (Join-Path $dir 'tun\sing-box.exe') -PathType Leaf)
+        }
+
+        $prefixPath = Join-Path $root 'zapret-service-prefix.txt'
+        $servicePrefix = if (Test-Path -LiteralPath $prefixPath -PathType Leaf) {
+            (Get-Content -LiteralPath $prefixPath -Raw).Trim()
+        } else {
+            'Pulse-Zapret-'
+        }
+        $profiles = @(Get-ProfilePlan $Source $root $servicePrefix)
+        if (!$profiles.Count) { throw 'No compatible Zapret profiles found.' }
+        if ($profiles.Service | Group-Object | Where-Object Count -GT 1) { throw 'Duplicate profile names.' }
+        Write-Host "Zapret: $Source"
+        Write-Host "Happ:   $HappPath"
+        Write-Host "$($profiles.Count) compatible profiles: $($profiles.Label -join ', ')"
+        foreach ($core in 'core\xray.exe', 'tun\sing-box.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $HappPath $core) -PathType Leaf)) {
+                Write-Warning "Core missing: $core. Its server types will be unavailable."
+            }
+        }
+        if ($Plan) { return }
+    }
 
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (!$admin) {
-        $quotedScript = $PSCommandPath.Replace("'", "''")
-        $quotedSource = $Source.Replace("'", "''")
-        $quotedHapp = $HappPath.Replace("'", "''")
-        $sid = ([Security.Principal.SecurityIdentifier]$OwnerSid).Value
-        $invoke = "& '$quotedScript' -Source '$quotedSource' -HappPath '$quotedHapp' -OwnerSid '$sid' -NonInteractive"
-        if (!$NonInteractive) { $invoke += ' -PauseOnFailure' }
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
-        $argsForAdmin = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
-        $child = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList $argsForAdmin
-        if ($child.ExitCode) {
-            [Console]::Error.WriteLine("Elevated installer exited with code $($child.ExitCode). See the administrator window for the error.")
-            exit $child.ExitCode
+    if (!$ServicePhase) {
+        if ($admin) { throw 'Start Install.cmd from your normal Windows session. It requests administrator rights only for service setup.' }
+        $tasks = @(Get-PreviousPulseTasks $previousExes)
+        $run = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Pulse
+        $knownCommands = ($previousExes + $installed) | ForEach-Object { '"' + $_ + '" --tray' }
+        if ($run -and $run -notin $knownCommands) { throw 'Another startup entry is named Pulse.' }
+        $wasInstalled = $configuredRoot -or (Test-Path -LiteralPath $installed)
+        $enableStartup = !$wasInstalled -or [bool]$run -or [bool]($tasks | Where-Object {
+            $_.State -ne 'Disabled' -and @($_.Triggers | Where-Object Enabled).Count
+        })
+        if (!$reuseServices -or ($tasks | Where-Object State -NE 'Disabled')) {
+            $quotedScript = $PSCommandPath.Replace("'", "''")
+            $owner = ([Security.Principal.SecurityIdentifier]$OwnerSid).Value
+            $invoke = "& '$quotedScript' -ServicePhase -OwnerSid '$owner' -NonInteractive"
+            if (!$reuseServices) {
+                $quotedSource = $Source.Replace("'", "''")
+                $quotedHapp = $HappPath.Replace("'", "''")
+                $invoke += " -Source '$quotedSource' -HappPath '$quotedHapp'"
+            }
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
+            $argsForAdmin = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+            $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $child = Start-Process -FilePath $windowsPowerShell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList $argsForAdmin
+            if ($child.ExitCode) { throw 'Pulse service setup failed. See Pulse-install-error.txt in the temporary folder.' }
         }
-        Write-Host 'Happ Relay installed.'
+        Install-PulseApplication $app $installed $previousExes $enableStartup
+        Write-Host 'Pulse installed. Open it from the Windows notification area.'
         return
     }
 
+    if (!$admin) { throw 'The Pulse service setup requires administrator rights.' }
+    Close-PulseApplications $previousExes
+    foreach ($task in (Get-PreviousPulseTasks $previousExes)) {
+        if ($task.State -ne 'Disabled') { Disable-ScheduledTask -InputObject $task | Out-Null }
+    }
+    if ($reuseServices) { return }
+
     $existingZapret = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     if ($existingZapret -and $existingZapret.Status -ne 'Stopped') {
-        throw 'Stop the existing zapret service before installing Happ Relay.'
+        throw 'Stop the existing zapret service before installing Pulse.'
     }
     Initialize-ServiceConfiguration
-    $owner = ([Security.Principal.SecurityIdentifier]$OwnerSid).Translate([Security.Principal.NTAccount]).Value
     New-Item -ItemType Directory -Force -Path $root | Out-Null
-    $installed = Join-Path $root 'HappRelay.exe'
-    Get-Process -Name 'HappRelay' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $installed } | ForEach-Object {
-            Stop-Process -Id $_.Id -Force
-            $_.WaitForExit()
-        }
-    Get-Service -Name 'HappRelay-*' -ErrorAction SilentlyContinue |
+    Get-Service -Name "$servicePrefix*" -ErrorAction SilentlyContinue |
         Where-Object Status -NE Stopped | Stop-Service -Force
-    Copy-Item -LiteralPath $app -Destination $installed -Force
     foreach ($dir in 'bin', 'lists') {
         New-Item -ItemType Directory -Force -Path "$root\$dir" | Out-Null
         Get-ChildItem -LiteralPath "$Source\$dir" -File | ForEach-Object {
@@ -329,16 +472,17 @@ try {
     foreach ($profile in $profiles) {
         $service = Get-Service -Name $profile.Service -ErrorAction SilentlyContinue
         if (!$service) {
-            New-Service -Name $profile.Service -BinaryPathName $profile.Command -StartupType Manual -DisplayName "Happ Relay - $($profile.Label)" | Out-Null
+            New-Service -Name $profile.Service -BinaryPathName $profile.Command -StartupType Manual -DisplayName "Pulse - $($profile.Label)" | Out-Null
         } else {
-            try { [HappRelayServiceConfiguration]::SetCommand($profile.Service, $profile.Command) }
+            Set-Service -Name $profile.Service -DisplayName "Pulse - $($profile.Label)"
+            try { [PulseServiceConfiguration]::SetCommand($profile.Service, $profile.Command) }
             catch {
                 $cause = $_.Exception.GetBaseException()
                 throw "Could not update $($profile.Service): $($cause.Message) (Win32 $($cause.NativeErrorCode))"
             }
         }
 
-        try { [HappRelayServiceConfiguration]::GrantProfileControl($profile.Service, $OwnerSid) }
+        try { [PulseServiceConfiguration]::GrantProfileControl($profile.Service, $OwnerSid) }
         catch {
             $cause = $_.Exception.GetBaseException()
             throw "Could not configure permissions for $($profile.Service): $($cause.Message) (Win32 $($cause.NativeErrorCode))"
@@ -347,14 +491,9 @@ try {
     [IO.File]::WriteAllLines((Join-Path $root 'profiles.txt'), [string[]]$profiles.Label)
     [IO.File]::WriteAllText($savedHappPath, $HappPath)
 
-    $action = New-ScheduledTaskAction -Execute $installed -Argument '--tray'
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName 'Happ Relay' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $owner) -Settings $settings -User $owner -RunLevel Limited -Force | Out-Null
-    Start-ScheduledTask -TaskName 'Happ Relay'
-    Write-Host 'Happ Relay installed. Open it from the Windows notification area.'
 } catch {
     $message = $_.Exception.Message
-    try { $message | Out-File -LiteralPath (Join-Path $env:TEMP 'HappRelay-install-error.txt') -Force }
+    try { $message | Out-File -LiteralPath (Join-Path $env:TEMP 'Pulse-install-error.txt') -Force }
     catch { }
     [Console]::Error.WriteLine($message)
     if ($PauseOnFailure) { [void](Read-Host 'Press Enter to close this window') }
