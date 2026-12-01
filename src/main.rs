@@ -12,7 +12,7 @@ mod vpn;
 mod zapret_test;
 
 use canvas::{Align, Canvas, Color, RectF, Star};
-use engine::{stop_vpn, tunnel, wide, Engine, ZapretMode};
+use engine::{stop_vpn, tunnel, wide, Engine, EngineCheck, ZapretMode};
 use geo::{decode_flag, FlagPixels};
 use native_windows_gui as ui;
 use std::{
@@ -71,6 +71,7 @@ const SIDEBAR_W: f32 = 278.0;
 
 const TIMER_ENGINE: usize = 1;
 const WM_APP_FRAME: u32 = WM_APP + 1;
+const WM_APP_ENGINE_RESULT: u32 = WM_APP + 2;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -299,6 +300,7 @@ struct AppState {
     hwnd: HWND,
     canvas: Canvas,
     engine: Engine,
+    engine_check: EngineCheck,
     geo: geo::Panel,
     subs: SubManager,
     vpn: VpnCore,
@@ -310,6 +312,7 @@ struct AppState {
     settings_background: Vec<u32>,
     pending_button: Option<(HitTarget, Instant)>,
     test_modal_open: bool,
+    test_requested: bool,
     test_scroll: f32,
     vpn_state: Result<bool, String>,
     zap_status: Result<String, String>,
@@ -373,6 +376,24 @@ impl AppState {
     }
 
     fn sync_status(&mut self) {
+        self.refresh_status(true);
+    }
+
+    fn start_zapret_test(&mut self) {
+        if self.engine.mode == ZapretMode::Off {
+            self.tester.status_line = "Для запуска теста сначала выберите режим Zapret".into();
+        } else if self.vpn_state.as_ref().is_ok_and(|&active| active) {
+            self.tester.status_line =
+                "Сначала отключите Proxy для точного теста Zapret".into();
+        } else if self.engine_check.busy() {
+            self.test_requested = true;
+            self.tester.status_line = "Ждём ответа службы Zapret…".into();
+        } else {
+            self.tester.start(&self.engine.profiles);
+        }
+    }
+
+    fn refresh_status(&mut self, request_check: bool) {
         self.sync_expanded();
         let visible = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
         let ext_vpn = tunnel();
@@ -387,19 +408,32 @@ impl AppState {
             self.vpn_state.as_ref().ok().copied(),
             self.vpn.active_http_port,
         );
-        if !self.tester.running {
-            self.zap_status = self.engine.update(self.vpn_state.as_ref().ok().copied());
-        } else {
+        let vpn = self.vpn_state.as_ref().ok().copied();
+        if let Some(result) = self.engine_check.poll(&mut self.engine, vpn) {
+            self.zap_status = result;
+        }
+        if self.test_requested && !self.engine_check.busy() {
+            self.test_requested = false;
+            self.start_zapret_test();
+        }
+        if self.tester.running {
             self.zap_status = Ok("Тестирование…".into());
+        } else if request_check && !self.test_requested {
+            let hwnd = self.hwnd as usize;
+            self.engine_check.start(&self.engine, vpn, move || unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_ENGINE_RESULT, 0, 0);
+            });
         }
 
         let safe_to_restart = !visible
             && self.vpn_state == Ok(false)
             && !self.tester.running
+            && !self.test_requested
             && !self.subs.pinging
             && !self.subs.fetching;
         if self.update.tick(safe_to_restart) {
             self.tester.finish_for_exit();
+            self.engine_check.cancel();
             unsafe { PostQuitMessage(0) };
             return;
         }
@@ -1582,6 +1616,14 @@ impl AppState {
             Align::Left,
         );
 
+        self.canvas.draw_text_plain(
+            concat!("Pulse ", env!("CARGO_PKG_VERSION")),
+            RectF::new(242.0, RECT_SET_DONE.y, 244.0, RECT_SET_DONE.h),
+            self.canvas.fonts.small,
+            text_dim,
+            Align::Left,
+        );
+
         // Done button
         self.canvas.draw_rounded_rect(
             RECT_SET_DONE,
@@ -1847,7 +1889,8 @@ impl AppState {
             Align::Left,
         );
 
-        let (run_bg, run_ink) = if self.tester.running {
+        let busy = self.tester.running || self.test_requested;
+        let (run_bg, run_ink) = if busy {
             (Color::rgb(68, 32, 44), text_primary)
         } else {
             (Color::rgb(232, 236, 244), Color::rgb(12, 14, 18))
@@ -1857,7 +1900,7 @@ impl AppState {
             8.0,
             run_bg,
             0.98,
-            if self.tester.running {
+            if busy {
                 Some((Color::rgb(248, 113, 113), 0.45))
             } else {
                 None
@@ -1865,10 +1908,10 @@ impl AppState {
         );
         self.draw_button_feedback(HitTarget::TestRun, RECT_TEST_RUN, 8.0, run_ink);
         self.canvas.draw_text(
-            if self.tester.running { "Остановить" } else { "Запустить тест" },
+            if busy { "Остановить" } else { "Запустить тест" },
             RECT_TEST_RUN,
             self.canvas.fonts.small,
-            if self.tester.running { text_primary } else { Color::rgb(12, 14, 18) },
+            if busy { text_primary } else { Color::rgb(12, 14, 18) },
             Align::Center,
         );
 
@@ -2106,7 +2149,7 @@ unsafe extern "system" fn wnd_proc(
                 state.pacer.queued.store(false, Ordering::Release);
                 if state.anim_running {
                     state.tick_animations();
-                    state.render();
+                    InvalidateRect(hwnd, ptr::null(), 0);
                     if let Some((target, ready)) = state.pending_button {
                         if Instant::now() >= ready {
                             state.pending_button = None;
@@ -2114,6 +2157,12 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+            }
+            0
+        }
+        WM_APP_ENGINE_RESULT => {
+            if let Ok(mut state) = state_cell.try_borrow_mut() {
+                state.refresh_status(false);
             }
             0
         }
@@ -2516,16 +2565,13 @@ unsafe fn activate_target(state: &mut AppState, hwnd: HWND, target: HitTarget) {
             }
         }
         HitTarget::TestRun => {
-            if state.tester.running {
+            if state.test_requested {
+                state.test_requested = false;
+                state.tester.status_line = "Запуск теста отменён".into();
+            } else if state.tester.running {
                 state.tester.cancel();
-            } else if state.engine.mode == ZapretMode::Off {
-                state.tester.status_line = "Для запуска теста сначала выберите режим Zapret".into();
-            } else if state.vpn_state.as_ref().is_ok_and(|&v| v) {
-                state.tester.status_line =
-                    "Сначала отключите Proxy для точного теста Zapret".into();
             } else {
-                let profiles = state.engine.profiles.clone();
-                state.tester.start(&profiles);
+                state.start_zapret_test();
             }
         }
         HitTarget::TestClose => {
@@ -2781,6 +2827,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hwnd: temp_hwnd,
         canvas,
         engine,
+        engine_check: EngineCheck::default(),
         geo: geo::Panel::new(),
         subs,
         vpn: VpnCore::new(),
@@ -2792,6 +2839,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings_background: Vec::new(),
         pending_button: None,
         test_modal_open: false,
+        test_requested: false,
         test_scroll: 0.0,
         vpn_state: Ok(false),
         zap_status: Ok("Проверка…".into()),
@@ -2887,6 +2935,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    {
+        let mut state = state.borrow_mut();
+        state.engine_check.cancel();
+        state.tester.finish_for_exit();
+    }
     pacer.stop.store(true, Ordering::Release);
     pacer.set_active(false);
     pacer.cv.notify_one();

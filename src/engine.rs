@@ -2,6 +2,11 @@ use std::{
     fs,
     path::PathBuf,
     ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{NetworkManagement::IpHelper::*, System::Services::*};
@@ -81,6 +86,7 @@ impl ZapretMode {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Engine {
     pub profiles: Vec<String>,
     pub selected: usize,
@@ -90,6 +96,91 @@ pub struct Engine {
     off_since: Option<Instant>,
     force_stop: bool,
 }
+type EngineResult = (Engine, Result<String, String>);
+
+#[derive(Default)]
+pub struct EngineCheck {
+    pending: Option<PendingCheck>,
+}
+
+struct PendingCheck {
+    requested: Engine,
+    vpn: Option<bool>,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<EngineResult>,
+}
+
+impl EngineCheck {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn start(&mut self, engine: &Engine, vpn: Option<bool>, notify: impl FnOnce() + Send + 'static) {
+        self.start_with(engine, vpn, move |engine, cancel| engine.update(vpn, cancel), notify);
+    }
+
+    fn start_with(
+        &mut self,
+        engine: &Engine,
+        vpn: Option<bool>,
+        check: impl FnOnce(&mut Engine, &AtomicBool) -> Result<String, String> + Send + 'static,
+        notify: impl FnOnce() + Send + 'static,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let mut snapshot = engine.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (send, receive) = mpsc::channel();
+        self.pending = Some(PendingCheck {
+            requested: engine.clone(),
+            vpn,
+            cancel,
+            result: receive,
+        });
+        std::thread::spawn(move || {
+            let status = check(&mut snapshot, &worker_cancel);
+            if send.send((snapshot, status)).is_ok() {
+                notify();
+            }
+        });
+    }
+
+    pub fn poll(&mut self, engine: &mut Engine, vpn: Option<bool>) -> Option<Result<String, String>> {
+        let pending = self.pending.as_ref()?;
+        let current = pending.requested == *engine && pending.vpn == vpn;
+        if !current {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        let usable = current && !pending.cancel.load(Ordering::Acquire);
+        match pending.result.try_recv() {
+            Ok((updated, status)) => {
+                self.pending = None;
+                if usable {
+                    *engine = updated;
+                    return Some(status);
+                }
+            }
+            Err(TryRecvError::Disconnected) => self.pending = None,
+            Err(TryRecvError::Empty) => {}
+        }
+        None
+    }
+
+    pub fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for EngineCheck {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Engine {
     pub fn load() -> Self {
         let root = crate::happ_paths::service_root();
@@ -157,7 +248,7 @@ impl Engine {
         self.force_stop = true;
     }
 
-    pub fn update(&mut self, vpn: Option<bool>) -> Result<String, String> {
+    fn update(&mut self, vpn: Option<bool>, cancel: &AtomicBool) -> Result<String, String> {
         if self.profiles.is_empty() {
             return Err("Требуется установка служб".into());
         }
@@ -176,9 +267,12 @@ impl Engine {
             let mut active = None;
             let mut first_error = None;
             for (i, p) in self.profiles.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Проверка отменена".into());
+                }
                 let stop = stopping_all
                     || zapret_enabled && (vpn == Some(true) || ready && i != self.selected);
-                match profile_status(&scm, p, stop) {
+                match profile_status(&scm, p, stop, cancel) {
                     Ok(Some(status)) => active = Some(status),
                     Ok(None) => {}
                     Err(error) if stopping_all => {
@@ -201,7 +295,9 @@ impl Engine {
                     profile_service_name(p).as_ptr(),
                     SERVICE_START,
                 ))?;
-                if StartServiceW(svc.0, 0, ptr::null()) == 0 {
+                if !cancel.load(Ordering::Acquire)
+                    && StartServiceW(svc.0, 0, ptr::null()) == 0
+                {
                     return Err(std::io::Error::last_os_error().to_string());
                 }
                 return Ok(format!("{p} · запуск"));
@@ -228,7 +324,44 @@ fn profile_service_name(profile: &str) -> Vec<u16> {
     wide(&format!("{prefix}{}", profile.replace(' ', "_")))
 }
 
-fn profile_status(scm: &Handle, profile: &str, stop: bool) -> Result<Option<String>, String> {
+#[test]
+fn pending_service_check_leaves_caller_free_and_discards_stale_results() {
+    let mut engine = Engine {
+        profiles: vec!["ALT".into()],
+        selected: 0,
+        auto: true,
+        mode: ZapretMode::FollowPreference,
+        settings: PathBuf::new(),
+        off_since: None,
+        force_stop: false,
+    };
+    let (release, blocked) = mpsc::channel();
+    let (notify, completed) = mpsc::channel();
+    let mut check = EngineCheck::default();
+    check.start_with(
+        &engine,
+        Some(false),
+        move |snapshot, cancel| {
+            blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cancel.load(Ordering::Acquire));
+            snapshot.force_stop = true;
+            Ok("old status".into())
+        },
+        move || { let _ = notify.send(()); },
+    );
+
+    assert!(check.busy());
+    assert!(check.poll(&mut engine, Some(false)).is_none());
+    engine.select_mode(ZapretMode::Off);
+    assert!(check.poll(&mut engine, Some(false)).is_none());
+    release.send(()).unwrap();
+    completed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(check.poll(&mut engine, Some(false)).is_none());
+    assert!(!check.busy());
+    assert!(engine.mode == ZapretMode::Off && !engine.force_stop);
+}
+
+fn profile_status(scm: &Handle, profile: &str, stop: bool, cancel: &AtomicBool) -> Result<Option<String>, String> {
     let name = profile_service_name(profile);
     unsafe {
         let svc = handle(OpenServiceW(
@@ -244,6 +377,7 @@ fn profile_status(scm: &Handle, profile: &str, stop: bool) -> Result<Option<Stri
             return Ok(None);
         }
         if stop
+            && !cancel.load(Ordering::Acquire)
             && matches!(state.dwCurrentState, SERVICE_RUNNING | SERVICE_PAUSED)
             && ControlService(svc.0, SERVICE_CONTROL_STOP, &mut state) == 0
         {
@@ -312,7 +446,7 @@ pub fn start_happ_service() -> Result<(), String> {
     }
 }
 
-pub fn stop_all_zapret_services(profiles: &[String], exiting: &std::sync::Mutex<bool>) -> Result<(), String> {
+pub fn stop_all_zapret_services(profiles: &[String], exiting: &AtomicBool) -> Result<(), String> {
     unsafe {
         let scm = handle(OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT))?;
         for p in profiles {
@@ -324,14 +458,11 @@ pub fn stop_all_zapret_services(profiles: &[String], exiting: &std::sync::Mutex<
             )) {
                 let mut st: SERVICE_STATUS = std::mem::zeroed();
                 if QueryServiceStatus(svc.0, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED {
-                    {
-                        let exiting = exiting.lock().unwrap();
-                        if *exiting {
-                            return Ok(());
-                        }
-                        if st.dwCurrentState == SERVICE_RUNNING {
-                            let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
-                        }
+                    if exiting.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if st.dwCurrentState == SERVICE_RUNNING {
+                        let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
                     }
                     for _ in 0..35 {
                         std::thread::sleep(Duration::from_millis(100));
@@ -348,7 +479,7 @@ pub fn stop_all_zapret_services(profiles: &[String], exiting: &std::sync::Mutex<
     }
 }
 
-pub fn start_zapret_service_blocking(profile: &str, exiting: &std::sync::Mutex<bool>) -> Result<(), String> {
+pub fn start_zapret_service_blocking(profile: &str, exiting: &AtomicBool) -> Result<(), String> {
     unsafe {
         let scm = handle(OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT))?;
         let name = profile_service_name(profile);
@@ -362,8 +493,7 @@ pub fn start_zapret_service_blocking(profile: &str, exiting: &std::sync::Mutex<b
             return Err(std::io::Error::last_os_error().to_string());
         }
         if st.dwCurrentState == SERVICE_STOPPED {
-            let exiting = exiting.lock().unwrap();
-            if *exiting {
+            if exiting.load(Ordering::Acquire) {
                 return Ok(());
             }
             if StartServiceW(svc.0, 0, ptr::null()) == 0 {
