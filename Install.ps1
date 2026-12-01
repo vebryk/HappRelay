@@ -58,7 +58,12 @@ function Get-ProfilePlan {
     $ranges = @{ tcp = '12'; udp = '12' }
     $filterPath = Join-Path $From 'utils\game_filter.enabled'
     if (Test-Path -LiteralPath $filterPath -PathType Leaf) {
-        $filter = ConvertFrom-StringData (Get-Content -LiteralPath $filterPath -Raw)
+        $filter = @{}
+        foreach ($line in Get-Content -LiteralPath $filterPath) {
+            if ($line -match '^\s*(mode|tcp|udp)\s*=\s*(\S+)\s*$') {
+                $filter[$Matches[1]] = $Matches[2]
+            }
+        }
         foreach ($proto in 'tcp', 'udp') {
             if ($filter.mode -in 'all', $proto -and $filter[$proto] -match '^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$') {
                 $ranges[$proto] = $filter[$proto]
@@ -105,6 +110,10 @@ function Get-ProfilePlan {
 }
 
 try {
+    $app = Join-Path $PSScriptRoot 'HappRelay.exe'
+    if (!$Plan -and !(Test-Path -LiteralPath $app -PathType Leaf)) {
+        throw 'Download the HappRelay Windows ZIP from https://github.com/vebryk/HappRelay/releases and extract it before running Install.cmd. The source ZIP does not contain HappRelay.exe.'
+    }
     $root = Join-Path $env:ProgramFiles 'HappRelay'
     $zapretCandidates = @($PSScriptRoot, (Join-Path $PSScriptRoot 'zapret'))
     if ($env:USERPROFILE) {
@@ -145,10 +154,6 @@ try {
     }
     if ($Plan) { return }
 
-    $app = Join-Path $PSScriptRoot 'HappRelay.exe'
-    if (!(Test-Path -LiteralPath $app -PathType Leaf)) {
-        throw 'HappRelay.exe is missing next to Install.ps1. Extract the complete release archive.'
-    }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (!$admin) {
