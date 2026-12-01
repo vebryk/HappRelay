@@ -183,13 +183,7 @@ impl Drop for EngineCheck {
 
 impl Engine {
     pub fn load() -> Self {
-        let root = crate::happ_paths::service_root();
-        let profiles = fs::read_to_string(root.join("profiles.txt"))
-            .unwrap_or_default()
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        let profiles = load_profiles();
         let settings = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
             .join("Pulse")
             .join("settings.txt");
@@ -213,6 +207,18 @@ impl Engine {
             force_stop: false,
         }
     }
+    pub fn reload_profiles(&mut self) {
+        let selected = self.profiles.get(self.selected);
+        let profiles = load_profiles();
+        self.selected = profiles
+            .iter()
+            .position(|profile| Some(profile) == selected)
+            .or_else(|| profiles.iter().position(|profile| profile == "ALT13"))
+            .unwrap_or(0);
+        self.profiles = profiles;
+        self.off_since = None;
+    }
+
     pub fn save(&self) -> Result<(), String> {
         (move || -> std::io::Result<()> {
             fs::create_dir_all(self.settings.parent().unwrap())?;
@@ -305,6 +311,16 @@ impl Engine {
             Ok("Остановлен".into())
         }
     }
+}
+
+fn load_profiles() -> Vec<String> {
+    let root = crate::happ_paths::service_root();
+    fs::read_to_string(root.join("profiles.txt"))
+        .unwrap_or_default()
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
 }
 
 fn profile_service_name(profile: &str) -> Vec<u16> {

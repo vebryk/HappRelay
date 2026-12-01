@@ -1,7 +1,9 @@
-param(
+﻿param(
     [string]$Source,
     [string]$HappPath,
     [switch]$Plan,
+    [switch]$ChooseZapret,
+    [switch]$ReconfigureZapret,
     [switch]$ServicePhase,
     [switch]$FromExplorer,
     [switch]$NonInteractive,
@@ -410,9 +412,142 @@ function Start-InstallerAsDesktopUser {
     )
 }
 
+
+function Select-ZapretFolder {
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Выберите папку Zapret с bin, lists и профилями general*.bat.'
+    $dialog.ShowNewFolderButton = $false
+    try {
+        if ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {
+            return $dialog.SelectedPath
+        }
+    } finally { $dialog.Dispose() }
+}
+
+function Set-PulseZapretFolder {
+    param([string]$Root)
+    if (!$Source) { throw 'Укажите папку Zapret.' }
+    $folder = Select-InstallPath 'Zapret' $Source @() {
+        param($dir)
+        (Test-Path -LiteralPath (Join-Path $dir 'bin\winws.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $dir 'lists') -PathType Container) -and
+            [bool](Get-ChildItem -LiteralPath $dir -Filter 'general*.bat' -File | Select-Object -First 1)
+    }
+    $prefixPath = Join-Path $Root 'zapret-service-prefix.txt'
+    $prefix = if (Test-Path -LiteralPath $prefixPath -PathType Leaf) {
+        (Get-Content -LiteralPath $prefixPath -Raw).Trim()
+    } elseif ((Split-Path -Leaf $Root) -eq 'HappRelay') { 'HappRelay-' }
+    else { 'Pulse-Zapret-' }
+    if ($prefix -notin 'Pulse-Zapret-','HappRelay-') { throw 'Не удалось определить службы Zapret для Pulse.' }
+
+    # Stage a complete copy before touching the active service configuration.
+    $deployment = Join-Path $Root ('zapret-' + [guid]::NewGuid().ToString('N'))
+    $profiles = @(Get-ProfilePlan $folder $deployment $prefix)
+    if (!$profiles.Count -or ($profiles.Service | Group-Object | Where-Object Count -GT 1)) {
+        throw 'В выбранной папке нет совместимых профилей Zapret или их имена повторяются.'
+    }
+    if ($Plan) {
+        $profiles | Select-Object Label,Service
+        return
+    }
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (!$ServicePhase) {
+        $script = $PSCommandPath.Replace("'", "''")
+        $selected = $folder.Replace("'", "''")
+        $owner = ([Security.Principal.SecurityIdentifier]$OwnerSid).Value
+        $invoke = "& '$script' -ReconfigureZapret -ServicePhase -Source '$selected' -OwnerSid '$owner' -NonInteractive"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
+        $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $child = Start-Process -FilePath $windowsPowerShell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+        if ($child.ExitCode) {
+            $log = Join-Path $env:TEMP 'Pulse-install-error.txt'
+            if (Test-Path -LiteralPath $log) { throw (Get-Content -LiteralPath $log -Raw).Trim() }
+            throw 'Не удалось переключить папку Zapret.'
+        }
+        return
+    }
+    if (!$admin) { throw 'Для изменения служб Zapret нужны права администратора.' }
+
+    $standalone = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+    if ($standalone -and $standalone.Status -ne 'Stopped') {
+        throw 'Сначала остановите отдельную службу zapret, затем повторите выбор папки в Pulse.'
+    }
+    Initialize-ServiceConfiguration
+    if ((Test-Path -LiteralPath $Root) -and
+        ((Get-Item -LiteralPath $Root).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Системная папка Pulse указывает в другое расположение.'
+    }
+    foreach ($dir in 'bin','lists') {
+        $target = Join-Path $deployment $dir
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        Get-ChildItem -LiteralPath (Join-Path $folder $dir) -File | ForEach-Object {
+            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Файл Zapret является ссылкой: $($_.Name)"
+            }
+            [IO.File]::Copy($_.FullName, (Join-Path $target $_.Name))
+        }
+    }
+    $pendingProfiles = Join-Path $Root ('profiles-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [IO.File]::WriteAllLines($pendingProfiles, [string[]]$profiles.Label)
+
+    $active = @(Get-Service -Name "$prefix*" -ErrorAction SilentlyContinue | Where-Object Status -NE Stopped)
+    $changed = @{}
+    $created = @()
+    try {
+        $active | Stop-Service -Force
+        foreach ($profile in $profiles) {
+            $name = $profile.Service
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+                $changed[$name] = Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name ImagePath
+                [PulseServiceConfiguration]::SetCommand($name, $profile.Command)
+            } else {
+                New-Service -Name $name -BinaryPathName $profile.Command -StartupType Manual -DisplayName "Pulse - $($profile.Label)" | Out-Null
+                $created += $name
+            }
+            [PulseServiceConfiguration]::GrantProfileControl($name, $OwnerSid)
+        }
+        $profileFile = Join-Path $Root 'profiles.txt'
+        if (Test-Path -LiteralPath $profileFile) {
+            [IO.File]::Replace($pendingProfiles, $profileFile, (Join-Path $Root 'profiles.previous.txt'))
+        } else {
+            Move-Item -LiteralPath $pendingProfiles -Destination $profileFile
+        }
+    } catch {
+        foreach ($name in $changed.Keys) {
+            try { [PulseServiceConfiguration]::SetCommand($name, $changed[$name]) }
+            catch { Write-Warning $_ }
+        }
+        foreach ($name in $created) {
+            & (Join-Path $env:SystemRoot 'System32\sc.exe') delete $name | Out-Null
+        }
+        $active | Start-Service -ErrorAction SilentlyContinue
+        throw
+    }
+    try { [IO.File]::WriteAllText((Join-Path $Root 'zapret-source.txt'), $folder) }
+    catch { Write-Warning $_ }
+}
+
 try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($ChooseZapret) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $Source = Select-ZapretFolder
+        if (!$Source) { exit 2 }
+        $ReconfigureZapret = $true
+    }
+    if ($ReconfigureZapret) {
+        $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+        $roots = @((Join-Path $programFiles 'Pulse'), (Join-Path $programFiles 'HappRelay'))
+        $configured = $roots | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_ 'profiles.txt') -PathType Leaf
+        } | Select-Object -First 1
+        if (!$configured) { $configured = $roots[0] }
+        Set-PulseZapretFolder $configured
+        return
+    }
     if ($admin -and !$Plan -and !$ServicePhase) {
         Start-InstallerAsDesktopUser
         exit 10
@@ -428,7 +563,8 @@ try {
     $installed = Join-Path $env:LOCALAPPDATA 'Programs\Pulse\Pulse.exe'
     $configuredRoot = @($root, $legacyRoot) | Where-Object {
         (Test-Path -LiteralPath (Join-Path $_ 'profiles.txt') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $_ 'bin\winws.exe') -PathType Leaf)
+        ((Test-Path -LiteralPath (Join-Path $_ 'bin\winws.exe') -PathType Leaf) -or
+         (Test-Path -LiteralPath (Join-Path $_ 'zapret-source.txt') -PathType Leaf))
     } | Select-Object -First 1
     $reuseServices = !$Plan -and $configuredRoot -and !$Source -and !$HappPath
     if (!$reuseServices) {
@@ -560,6 +696,9 @@ try {
     $message = $_.Exception.Message
     try { $message | Out-File -LiteralPath (Join-Path $env:TEMP 'Pulse-install-error.txt') -Force }
     catch { }
+    if ($ChooseZapret) {
+        [void][Windows.Forms.MessageBox]::Show($message, 'Папка Zapret')
+    }
     [Console]::Error.WriteLine($message)
     if ($PauseOnFailure) { [void](Read-Host 'Press Enter to close this window') }
     exit 1

@@ -9,6 +9,7 @@ mod startup;
 mod sub;
 mod updater;
 mod vpn;
+mod zapret_folder;
 mod zapret_test;
 
 use canvas::{Align, Canvas, Color, RectF, Star};
@@ -106,6 +107,7 @@ const RECT_SET_ZAP_TEST: RectF = RectF::new(540.0, 184.0, 78.0, 34.0);
 const RECT_SET_AUTO_TOGGLE: RectF = RectF::new(570.0, 242.0, 48.0, 26.0);
 const RECT_SET_RU_TOGGLE: RectF = RectF::new(570.0, 294.0, 48.0, 26.0);
 const RECT_SET_STARTUP_TOGGLE: RectF = RectF::new(570.0, 346.0, 48.0, 26.0);
+const RECT_SET_ZAP_FOLDER: RectF = RectF::new(354.0, 398.0, 132.0, 34.0);
 const RECT_SET_DONE: RectF = RectF::new(498.0, 398.0, 120.0, 34.0);
 
 // Sub Modal rects (centered in 860x560)
@@ -147,6 +149,7 @@ enum HitTarget {
     SetZapDropdown,
     SetZapItem(usize),
     SetZapTest,
+    SetZapFolder,
     SetAutoToggle,
     SetRuToggle,
     SetStartupToggle,
@@ -308,6 +311,8 @@ struct AppState {
     settings_open: bool,
     startup_on: bool,
     startup_error: bool,
+    zapret_folder: Option<zapret_folder::FolderChange>,
+    zapret_folder_status: Option<String>,
     update: updater::UpdateCheck,
     settings_background: Vec<u32>,
     pending_button: Option<(HitTarget, Instant)>,
@@ -350,6 +355,28 @@ impl AppState {
             .unwrap_or("ALT")
     }
 
+    fn poll_zapret_folder(&mut self) {
+        let Some(change) = &mut self.zapret_folder else {
+            return;
+        };
+        let status = match change.poll() {
+            Ok(None) => return,
+            Ok(Some(status)) => status.code(),
+            Err(_) => None,
+        };
+        self.zapret_folder = None;
+        self.zapret_folder_status = match status {
+            Some(0) => {
+                self.engine.reload_profiles();
+                self.tester = ZapretTester::new(&self.engine.profiles);
+                self.dropdown_scroll = 0.0;
+                Some("Папка Zapret обновлена".into())
+            }
+            Some(2) => None,
+            _ => Some("Не удалось изменить папку Zapret".into()),
+        };
+    }
+
     fn sync_expanded(&mut self) {
         while self.expanded_subs.len() < self.subs.subs.len() {
             let idx = self.expanded_subs.len();
@@ -380,7 +407,9 @@ impl AppState {
     }
 
     fn start_zapret_test(&mut self) {
-        if self.engine.mode == ZapretMode::Off {
+        if self.zapret_folder.is_some() {
+            self.tester.status_line = "Дождитесь смены папки Zapret".into();
+        } else if self.engine.mode == ZapretMode::Off {
             self.tester.status_line = "Для запуска теста сначала выберите режим Zapret".into();
         } else if self.vpn_state.as_ref().is_ok_and(|&active| active) {
             self.tester.status_line =
@@ -395,6 +424,7 @@ impl AppState {
 
     fn refresh_status(&mut self, request_check: bool) {
         self.sync_expanded();
+        self.poll_zapret_folder();
         let visible = unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 };
         let ext_vpn = tunnel();
         let internal_vpn = self.vpn.is_running();
@@ -418,7 +448,7 @@ impl AppState {
         }
         if self.tester.running {
             self.zap_status = Ok("Тестирование…".into());
-        } else if request_check && !self.test_requested {
+        } else if request_check && !self.test_requested && self.zapret_folder.is_none() {
             let hwnd = self.hwnd as usize;
             self.engine_check.start(&self.engine, vpn, move || unsafe {
                 PostMessageW(hwnd as HWND, WM_APP_ENGINE_RESULT, 0, 0);
@@ -429,6 +459,7 @@ impl AppState {
             && self.vpn_state == Ok(false)
             && !self.tester.running
             && !self.test_requested
+            && self.zapret_folder.is_none()
             && !self.subs.pinging
             && !self.subs.fetching;
         if self.update.tick(safe_to_restart) {
@@ -683,6 +714,9 @@ impl AppState {
             }
             if RECT_SET_STARTUP_TOGGLE.contains(lx, ly) {
                 return HitTarget::SetStartupToggle;
+            }
+            if RECT_SET_ZAP_FOLDER.contains(lx, ly) {
+                return HitTarget::SetZapFolder;
             }
             if RECT_SET_DONE.contains(lx, ly) {
                 return HitTarget::SetDone;
@@ -1600,7 +1634,9 @@ impl AppState {
             self.anim.startup_toggle_pos,
         );
 
-        let st_line = if self.startup_error {
+        let st_line = if let Some(message) = &self.zapret_folder_status {
+            message.clone()
+        } else if self.startup_error {
             "Не удалось изменить автозапуск Pulse".to_owned()
         } else {
             match &self.zap_status {
@@ -1618,10 +1654,26 @@ impl AppState {
 
         self.canvas.draw_text_plain(
             concat!("Pulse ", env!("CARGO_PKG_VERSION")),
-            RectF::new(242.0, RECT_SET_DONE.y, 244.0, RECT_SET_DONE.h),
+            RectF::new(242.0, RECT_SET_DONE.y, 106.0, RECT_SET_DONE.h),
             self.canvas.fonts.small,
             text_dim,
             Align::Left,
+        );
+
+        self.canvas.draw_rounded_rect(
+            RECT_SET_ZAP_FOLDER,
+            9.0,
+            Color::rgb(30, 32, 39),
+            0.96,
+            Some((border_subtle, 0.12)),
+        );
+        self.draw_button_feedback(HitTarget::SetZapFolder, RECT_SET_ZAP_FOLDER, 9.0, text_primary);
+        self.canvas.draw_text(
+            "Папка Zapret…",
+            RECT_SET_ZAP_FOLDER,
+            self.canvas.fonts.body_bold,
+            text_primary,
+            Align::Center,
         );
 
         // Done button
@@ -2499,6 +2551,25 @@ unsafe fn activate_target(state: &mut AppState, hwnd: HWND, target: HitTarget) {
             }
             state.sync_status();
         }
+        HitTarget::SetZapFolder => {
+            state.dropdown_opened = false;
+            if state.zapret_folder.is_none() {
+                if state.tester.running || state.test_requested {
+                    state.zapret_folder_status = Some("Сначала остановите тест Zapret".into());
+                } else {
+                    state.engine_check.cancel();
+                    match zapret_folder::FolderChange::choose() {
+                        Ok(change) => {
+                            state.zapret_folder = Some(change);
+                            state.zapret_folder_status = Some("Выберите новую папку Zapret…".into());
+                        }
+                        Err(_) => {
+                            state.zapret_folder_status = Some("Не удалось открыть выбор папки".into());
+                        }
+                    }
+                }
+            }
+        }
         HitTarget::SetZapTest => {
             state.dropdown_opened = false;
             state.test_modal_open = true;
@@ -2835,6 +2906,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings_open: false,
         startup_on,
         startup_error: false,
+        zapret_folder: None,
+        zapret_folder_status: None,
         update: updater::UpdateCheck::new(),
         settings_background: Vec::new(),
         pending_button: None,
