@@ -3,6 +3,7 @@ param(
     [string]$HappPath,
     [switch]$Plan,
     [switch]$NonInteractive,
+    [switch]$PauseOnFailure,
     [string]$OwnerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
 )
 
@@ -109,6 +110,55 @@ function Get-ProfilePlan {
     }
 }
 
+function Initialize-ServiceConfiguration {
+    if ('HappRelayServiceConfiguration' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class HappRelayServiceConfiguration {
+    const uint Connect = 1;
+    const uint ChangeConfig = 2;
+    const uint ManualStart = 3;
+    const uint NoChange = uint.MaxValue;
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenSCManager(string machine, string database, uint access);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ChangeServiceConfig(IntPtr service, uint serviceType,
+        uint startType, uint errorControl, string command, string loadOrderGroup,
+        IntPtr tag, string dependencies, string account, string password, string displayName);
+
+    [DllImport("advapi32.dll")]
+    static extern bool CloseServiceHandle(IntPtr handle);
+
+    public static void SetCommand(string name, string command) {
+        IntPtr manager = OpenSCManager(null, null, Connect);
+        if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr service = OpenService(manager, name, ChangeConfig);
+            if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                if (!ChangeServiceConfig(service, NoChange, ManualStart, NoChange,
+                    command, null, IntPtr.Zero, null, null, null, null)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+            } finally {
+                CloseServiceHandle(service);
+            }
+        } finally {
+            CloseServiceHandle(manager);
+        }
+    }
+}
+'@
+}
+
 try {
     $app = Join-Path $PSScriptRoot 'HappRelay.exe'
     if (!$Plan -and !(Test-Path -LiteralPath $app -PathType Leaf)) {
@@ -162,10 +212,14 @@ try {
         $quotedHapp = $HappPath.Replace("'", "''")
         $sid = ([Security.Principal.SecurityIdentifier]$OwnerSid).Value
         $invoke = "& '$quotedScript' -Source '$quotedSource' -HappPath '$quotedHapp' -OwnerSid '$sid' -NonInteractive"
+        if (!$NonInteractive) { $invoke += ' -PauseOnFailure' }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
         $argsForAdmin = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
         $child = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList $argsForAdmin
-        if ($child.ExitCode) { throw "Elevated installer exited with code $($child.ExitCode)." }
+        if ($child.ExitCode) {
+            [Console]::Error.WriteLine("Elevated installer exited with code $($child.ExitCode). See the administrator window for the error.")
+            exit $child.ExitCode
+        }
         Write-Host 'Happ Relay installed.'
         return
     }
@@ -174,6 +228,7 @@ try {
     if ($existingZapret -and $existingZapret.Status -ne 'Stopped') {
         throw 'Stop the existing zapret service before installing Happ Relay.'
     }
+    Initialize-ServiceConfiguration
     $owner = ([Security.Principal.SecurityIdentifier]$OwnerSid).Translate([Security.Principal.NTAccount]).Value
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     $installed = Join-Path $root 'HappRelay.exe'
@@ -196,12 +251,15 @@ try {
     }
 
     foreach ($profile in $profiles) {
-        $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($profile.Service)'"
+        $service = Get-Service -Name $profile.Service -ErrorAction SilentlyContinue
         if (!$service) {
             New-Service -Name $profile.Service -BinaryPathName $profile.Command -StartupType Manual -DisplayName "Happ Relay - $($profile.Label)" | Out-Null
-        } elseif ($service.PathName -ne $profile.Command) {
-            $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments @{ PathName = $profile.Command; StartMode = 'Manual' }
-            if ($result.ReturnValue) { throw "Could not update $($profile.Service): $($result.ReturnValue)" }
+        } else {
+            try { [HappRelayServiceConfiguration]::SetCommand($profile.Service, $profile.Command) }
+            catch {
+                $cause = $_.Exception.GetBaseException()
+                throw "Could not update $($profile.Service): $($cause.Message) (Win32 $($cause.NativeErrorCode))"
+            }
         }
 
         $sddl = sc.exe sdshow $profile.Service | Where-Object { $_ -match '^D:' } | Select-Object -First 1
@@ -228,5 +286,6 @@ try {
     try { $message | Out-File -LiteralPath (Join-Path $env:TEMP 'HappRelay-install-error.txt') -Force }
     catch { }
     [Console]::Error.WriteLine($message)
+    if ($PauseOnFailure) { [void](Read-Host 'Press Enter to close this window') }
     exit 1
 }
