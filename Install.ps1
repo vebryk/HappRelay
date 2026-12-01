@@ -116,12 +116,19 @@ function Initialize-ServiceConfiguration {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 public static class HappRelayServiceConfiguration {
     const uint Connect = 1;
     const uint ChangeConfig = 2;
     const uint ManualStart = 3;
     const uint NoChange = uint.MaxValue;
+    const uint ReadControl = 0x20000;
+    const uint WriteDacl = 0x40000;
+    const uint DaclSecurityInformation = 4;
+    const int InsufficientBuffer = 122;
+    const int ProfileControlRights = 0x34; // SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr OpenSCManager(string machine, string database, uint access);
@@ -137,6 +144,14 @@ public static class HappRelayServiceConfiguration {
     [DllImport("advapi32.dll")]
     static extern bool CloseServiceHandle(IntPtr handle);
 
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool QueryServiceObjectSecurity(IntPtr service, uint securityInformation,
+        [Out] byte[] descriptor, uint size, out uint required);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetServiceObjectSecurity(IntPtr service, uint securityInformation,
+        byte[] descriptor);
+
     public static void SetCommand(string name, string command) {
         IntPtr manager = OpenSCManager(null, null, Connect);
         if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -146,6 +161,67 @@ public static class HappRelayServiceConfiguration {
             try {
                 if (!ChangeServiceConfig(service, NoChange, ManualStart, NoChange,
                     command, null, IntPtr.Zero, null, null, null, null)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+            } finally {
+                CloseServiceHandle(service);
+            }
+        } finally {
+            CloseServiceHandle(manager);
+        }
+    }
+
+    static byte[] ReadDacl(IntPtr manager, string name) {
+        IntPtr service = OpenService(manager, name, ReadControl);
+        if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            uint required;
+            if (!QueryServiceObjectSecurity(service, DaclSecurityInformation, null, 0, out required)) {
+                int error = Marshal.GetLastWin32Error();
+                if (error != InsufficientBuffer) throw new Win32Exception(error);
+            }
+            byte[] descriptor = new byte[required];
+            if (!QueryServiceObjectSecurity(service, DaclSecurityInformation,
+                descriptor, (uint)descriptor.Length, out required)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return descriptor;
+        } finally {
+            CloseServiceHandle(service);
+        }
+    }
+
+    public static void GrantProfileControl(string name, string ownerSid) {
+        SecurityIdentifier owner = new SecurityIdentifier(ownerSid);
+        IntPtr manager = OpenSCManager(null, null, Connect);
+        if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            RawSecurityDescriptor descriptor = new RawSecurityDescriptor(ReadDacl(manager, name), 0);
+            RawAcl acl = descriptor.DiscretionaryAcl;
+            if (acl == null) return;
+
+            int granted = 0;
+            int insertAt = acl.Count;
+            for (int i = 0; i < acl.Count; i++) {
+                GenericAce entry = acl[i];
+                if (entry.IsInherited && insertAt == acl.Count) insertAt = i;
+                CommonAce ace = entry as CommonAce;
+                if (ace != null && ace.AceType == AceType.AccessAllowed
+                    && (ace.AceFlags & AceFlags.InheritOnly) == 0 && owner.Equals(ace.SecurityIdentifier)) {
+                    granted |= ace.AccessMask;
+                }
+            }
+            int needed = ProfileControlRights & ~granted;
+            if (needed == 0) return;
+            acl.InsertAce(insertAt, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+                needed, owner, false, null));
+            byte[] updated = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(updated, 0);
+
+            IntPtr service = OpenService(manager, name, WriteDacl);
+            if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                if (!SetServiceObjectSecurity(service, DaclSecurityInformation, updated)) {
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 }
             } finally {
@@ -262,15 +338,10 @@ try {
             }
         }
 
-        $sddl = sc.exe sdshow $profile.Service | Where-Object { $_ -match '^D:' } | Select-Object -First 1
-        if ($LASTEXITCODE -or !$sddl) { throw "Could not read permissions: $($profile.Service)" }
-        $sddl = $sddl.Trim()
-        $ace = "(A;;CCLCSWRPWPLOCRRC;;;$OwnerSid)"
-        if (!$sddl.Contains($ace)) {
-            $audit = $sddl.IndexOf('S:')
-            if ($audit -lt 0) { $sddl += $ace } else { $sddl = $sddl.Insert($audit, $ace) }
-            sc.exe sdset $profile.Service $sddl | Out-Null
-            if ($LASTEXITCODE) { throw "Could not set permissions: $($profile.Service)" }
+        try { [HappRelayServiceConfiguration]::GrantProfileControl($profile.Service, $OwnerSid) }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            throw "Could not configure permissions for $($profile.Service): $($cause.Message) (Win32 $($cause.NativeErrorCode))"
         }
     }
     [IO.File]::WriteAllLines((Join-Path $root 'profiles.txt'), [string[]]$profiles.Label)
