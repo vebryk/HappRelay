@@ -3,6 +3,7 @@ param(
     [string]$HappPath,
     [switch]$Plan,
     [switch]$ServicePhase,
+    [switch]$FromExplorer,
     [switch]$NonInteractive,
     [switch]$PauseOnFailure,
     [string]$OwnerSid = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
@@ -378,7 +379,45 @@ function Install-PulseApplication {
     }
 }
 
+
+function Start-InstallerAsDesktopUser {
+    if ($FromExplorer) {
+        throw 'Explorer is running with administrator rights. Start Install.cmd in a normal Windows session.'
+    }
+
+    $shell = New-Object -ComObject Shell.Application
+    $desktopWindow = 0
+    # Ask the existing desktop Explorer instance to launch under its own token.
+    $desktop = $shell.Windows().FindWindowSW(0, $null, 8, [ref]$desktopWindow, 1)
+    if (!$desktop -or !$desktopWindow) {
+        throw 'The Windows desktop is unavailable. Sign in to Windows and start Install.cmd again.'
+    }
+
+    $quotedScript = $PSCommandPath.Replace("'", "''")
+    $command = "& '$quotedScript' -FromExplorer"
+    if ($Source) { $command += " -Source '" + $Source.Replace("'", "''") + "'" }
+    if ($HappPath) { $command += " -HappPath '" + $HappPath.Replace("'", "''") + "'" }
+    if ($NonInteractive) { $command += ' -NonInteractive' }
+    if ($PauseOnFailure -or !$NonInteractive) { $command += ' -PauseOnFailure' }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $desktop.Document.Application.ShellExecute(
+        $windowsPowerShell,
+        "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded",
+        $PSScriptRoot,
+        'open',
+        1
+    )
+}
+
 try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($admin -and !$Plan -and !$ServicePhase) {
+        Start-InstallerAsDesktopUser
+        exit 10
+    }
+
     $app = Join-Path $PSScriptRoot 'Pulse.exe'
     if (!$Plan -and !(Test-Path -LiteralPath $app -PathType Leaf)) {
         throw 'Download the Pulse Windows ZIP from https://github.com/vebryk/HappRelay/releases and extract it before running Install.cmd. The source ZIP does not contain Pulse.exe.'
@@ -439,10 +478,7 @@ try {
         if ($Plan) { return }
     }
 
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (!$ServicePhase) {
-        if ($admin) { throw 'Start Install.cmd from your normal Windows session. It requests administrator rights only for service setup.' }
         $tasks = @(Get-PreviousPulseTasks $previousExes)
         $run = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).Pulse
         $knownCommands = ($previousExes + $installed) | ForEach-Object { '"' + $_ + '" --tray' }
