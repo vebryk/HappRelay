@@ -287,6 +287,33 @@ function Close-PulseApplications {
     }
 }
 
+function New-PulseDesktopShortcut {
+    param([string]$InstalledExe, [string[]]$PreviousExecutables)
+    $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
+    if (!$desktop -or !(Test-Path -LiteralPath $desktop -PathType Container)) {
+        throw 'The Windows desktop folder is unavailable.'
+    }
+
+    $shell = New-Object -ComObject WScript.Shell
+    $path = Join-Path $desktop 'Pulse.lnk'
+    $shortcut = $shell.CreateShortcut($path)
+    $pulseTargets = $PreviousExecutables + $InstalledExe
+    if ((Test-Path -LiteralPath $path) -and $shortcut.TargetPath -notin $pulseTargets) {
+        $path = Join-Path $desktop 'Pulse VPN.lnk'
+        $shortcut = $shell.CreateShortcut($path)
+        if ((Test-Path -LiteralPath $path) -and $shortcut.TargetPath -notin $pulseTargets) {
+            throw 'Both shortcut names are already in use.'
+        }
+    }
+
+    $shortcut.TargetPath = $InstalledExe
+    $shortcut.Arguments = ''
+    $shortcut.WorkingDirectory = Split-Path -Parent $InstalledExe
+    $shortcut.Description = 'Pulse'
+    $shortcut.IconLocation = "$InstalledExe,0"
+    $shortcut.Save()
+}
+
 function Install-PulseApplication {
     param([string]$SourceExe, [string]$InstalledExe, [string[]]$PreviousExecutables,
         [bool]$EnableStartup)
@@ -440,6 +467,8 @@ try {
             if ($child.ExitCode) { throw 'Pulse service setup failed. See Pulse-install-error.txt in the temporary folder.' }
         }
         Install-PulseApplication $app $installed $previousExes $enableStartup
+        try { New-PulseDesktopShortcut $installed $previousExes }
+        catch { Write-Warning ("Could not create the Pulse desktop shortcut. " + $_.Exception.Message) }
         Write-Host 'Pulse installed. Open it from the Windows notification area.'
         return
     }
